@@ -297,6 +297,25 @@ void *hlmod_cast_to_hl(PyObject *obj, hl_type *type)
     hl_type *actual = pointer->type;
     void *value = pointer->ptr;
     if (value && hl_is_dynamic(actual)) actual = ((vdynamic *)value)->t;
+    if (type->kind == HVIRTUAL && value && actual->kind != HVIRTUAL) {
+        /* A plain native object being assigned/passed where a Haxe
+           interface is expected: reuse HL's own hl_to_virtual (already
+           linked in from std/obj.c) to build the structural wrapper,
+           exactly as compiled bytecode does at a `ToVirtual` opcode. Field
+           matching is by name against the object's real proto/field table
+           (including any interfaces-synthesized proto entries from
+           create_subclass), so this works for any object shape the
+           interface's fields can resolve against - not just objects whose
+           Haxe-level declaration says `implements` that interface. */
+        if (actual->kind != HOBJ && actual->kind != HDYNOBJ) {
+            Py_DECREF(pointer);
+            PyErr_Format(PyExc_TypeError, "Native %s value cannot be viewed as a virtual/interface type.", kind2str(actual->kind));
+            return NULL;
+        }
+        vvirtual *virt = hl_to_virtual(type, (vdynamic *)value);
+        Py_DECREF(pointer);
+        return hlmod_pointer_slot(virt);
+    }
     if (!hl_safe_cast(actual, type)) {
         Py_DECREF(pointer);
         PyErr_Format(PyExc_TypeError, "Native %s value is not assignable to requested %s type.", kind2str(actual->kind), kind2str(type->kind));

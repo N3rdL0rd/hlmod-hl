@@ -294,6 +294,20 @@ PyObject *hlmod_py_type_index_for_name(PyObject *self, PyObject *args)
     return NULL;
 }
 
+PyObject *hlmod_py_function_type_index(PyObject *self, PyObject *args)
+{
+    int findex;
+    if (!PyArg_ParseTuple(args, "i", &findex)) return NULL;
+    hl_type *type = hlmod_function_type(findex);
+    if (!type) return NULL;
+    int index = hlmod_type_index(type);
+    if (index < 0) {
+        PyErr_SetString(PyExc_LookupError, "This function's HFUN type is not itself in the bytecode's type table.");
+        return NULL;
+    }
+    return PyLong_FromLong(index);
+}
+
 #pragma endregion
 #pragma region Call
 

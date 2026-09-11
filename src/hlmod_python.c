@@ -459,6 +459,22 @@ static hl_field_lookup *method_lookup(hl_runtime_obj *rt, int hash) {
     return NULL;
 }
 
+/* Finds a named member across a set of HVIRTUAL (Haxe interface) types.
+   Used so create_subclass can synthesize a brand-new proto slot for an
+   override name that satisfies an interface but isn't declared by any
+   ancestor class - see the "new (non-overriding) interface methods" pass
+   below. */
+static hl_obj_field *find_interface_field(hl_type **interfaces, Py_ssize_t ninterfaces, int hash) {
+    Py_ssize_t i;
+    for(i = 0; i < ninterfaces; i++) {
+        hl_type *iface = interfaces[i];
+        int j;
+        for(j = 0; j < iface->virt->nfields; j++)
+            if(iface->virt->fields[j].hashed_name == hash) return iface->virt->fields + j;
+    }
+    return NULL;
+}
+
 static void free_python_type(PythonType *p) {
     NativeCall *c = p->methods;
     while(c) {
@@ -475,11 +491,11 @@ static void free_python_type(PythonType *p) {
 }
 
 PyObject *hlmod_py_create_subclass(PyObject *self, PyObject *args) {
-    PyObject *base_arg, *cls, *overrides, *key, *value, *name;
+    PyObject *base_arg, *cls, *overrides, *interfaces_arg = NULL, *key, *value, *name;
     Py_ssize_t pos = 0;
     hl_type *base;
     PythonType *p;
-    if(!PyArg_ParseTuple(args, "OOO:create_subclass", &base_arg, &cls, &overrides)) return NULL;
+    if(!PyArg_ParseTuple(args, "OOO|O:create_subclass", &base_arg, &cls, &overrides, &interfaces_arg)) return NULL;
     if(!PyType_Check(cls) || !PyDict_Check(overrides)) {
         PyErr_SetString(PyExc_TypeError, "Subclass registration requires a class and override dictionary");
         return NULL;
@@ -490,9 +506,38 @@ PyObject *hlmod_py_create_subclass(PyObject *self, PyObject *args) {
         PyErr_SetString(PyExc_TypeError, "Only HL object classes support Python inheritance");
         return NULL;
     }
-    if(hlmod_python_init() < 0) return NULL;
+
+    /* Optional list of HVIRTUAL (Haxe interface) types this subclass should
+       also structurally satisfy for hl_to_virtual - see hlmod_cast.c's
+       HVIRTUAL handling. An override name matching one of these interfaces'
+       fields, but no ancestor method, gets a brand-new proto slot below
+       instead of the usual "Cannot override HL member" error. */
+    hl_type **interface_types = NULL;
+    Py_ssize_t ninterfaces = 0;
+    PyObject *interfaces_seq = NULL;
+    if(interfaces_arg && interfaces_arg != Py_None) {
+        interfaces_seq = PySequence_Fast(interfaces_arg, "interfaces must be iterable");
+        if(!interfaces_seq) return NULL;
+        ninterfaces = PySequence_Fast_GET_SIZE(interfaces_seq);
+        if(ninterfaces > 0) {
+            interface_types = malloc(sizeof(hl_type*) * ninterfaces);
+            if(!interface_types) { Py_DECREF(interfaces_seq); return PyErr_NoMemory(); }
+            Py_ssize_t n;
+            for(n = 0; n < ninterfaces; n++) {
+                hl_type *iface = type_argument(PySequence_Fast_GET_ITEM(interfaces_seq, n));
+                if(!iface) { free(interface_types); Py_DECREF(interfaces_seq); return NULL; }
+                if(iface->kind != HVIRTUAL) {
+                    PyErr_SetString(PyExc_TypeError, "interfaces must be HL virtual/interface types");
+                    free(interface_types); Py_DECREF(interfaces_seq); return NULL;
+                }
+                interface_types[n] = iface;
+            }
+        }
+    }
+
+    if(hlmod_python_init() < 0) { free(interface_types); Py_XDECREF(interfaces_seq); return NULL; }
     p = calloc(1, sizeof(*p));
-    if(!p) return PyErr_NoMemory();
+    if(!p) { free(interface_types); Py_XDECREF(interfaces_seq); return PyErr_NoMemory(); }
     hl_alloc_init(&p->context.alloc);
     p->context.functions_ptrs = base->obj->m->functions_ptrs;
     p->context.functions_types = base->obj->m->functions_types;
@@ -507,15 +552,91 @@ PyObject *hlmod_py_create_subclass(PyObject *self, PyObject *args) {
     p->lifetime_field.t = &hlt_bytes;
     p->lifetime_field.hashed_name = hl_hash_gen(USTR("__hlmod_python_peer"), false);
     name = PyObject_GetAttrString(cls, "__qualname__");
-    if(!name) goto fail;
+#define FREE_INTERFACES() do { free(interface_types); Py_XDECREF(interfaces_seq); } while(0)
+    if(!name) { FREE_INTERFACES(); goto fail; }
     const char *utf8 = PyUnicode_AsUTF8(name);
-    if(!utf8) { Py_DECREF(name); goto fail; }
+    if(!utf8) { Py_DECREF(name); FREE_INTERFACES(); goto fail; }
     size_t len = strlen(utf8) + 1;
     uchar *wide = malloc(len * sizeof(uchar));
-    if(!wide) { Py_DECREF(name); PyErr_NoMemory(); goto fail; }
+    if(!wide) { Py_DECREF(name); FREE_INTERFACES(); PyErr_NoMemory(); goto fail; }
     hl_from_utf8(wide, (int)len, utf8);
     p->object.name = wide;
     Py_DECREF(name);
+
+    /* Synthesize brand-new proto entries for override names that satisfy a
+       given interface but don't correspond to any existing ancestor
+       method. Must happen before the single hl_get_obj_proto call below:
+       once that runs, this type's proto/method tables are frozen (see
+       hl_get_obj_proto's `if (ot->vobj_proto) return t;` early-out). New
+       pindex values start right after the base class's own nproto range,
+       so they can never collide with an inherited virtual slot; findex
+       values are purely local to this subclass's own, separately-owned
+       functions_ptrs/functions_types arrays, so they can never collide
+       with the game's real findexes either. */
+    if(ninterfaces > 0 && PyDict_Size(overrides) > 0) {
+        int capacity = (int)PyDict_Size(overrides);
+        hl_runtime_obj *base_rt = hl_get_obj_rt(base);
+        hl_obj_proto *proto = hl_malloc(&p->context.alloc, (int)sizeof(hl_obj_proto) * capacity);
+        void **new_ptrs = hl_malloc(&p->context.alloc, (int)sizeof(void*) * capacity);
+        hl_type **new_types = hl_malloc(&p->context.alloc, (int)sizeof(hl_type*) * capacity);
+        if(!proto || !new_ptrs || !new_types) { FREE_INTERFACES(); PyErr_NoMemory(); goto fail; }
+        int slot = 0;
+        while(PyDict_Next(overrides, &pos, &key, &value)) {
+            const char *method = PyUnicode_AsUTF8(key);
+            if(!method) { FREE_INTERFACES(); goto fail; }
+            int hash = hl_hash_utf8(method);
+            if(find_method(base, hash)) continue; /* a real override, handled below */
+            hl_obj_field *field = find_interface_field(interface_types, ninterfaces, hash);
+            if(!field) continue; /* neither: errors in the override pass below */
+            if(field->t->kind != HFUN && field->t->kind != HMETHOD) {
+                PyErr_Format(PyExc_TypeError, "Interface member %s is not a method", method);
+                FREE_INTERFACES(); goto fail;
+            }
+            if(!PyCallable_Check(value)) {
+                PyErr_Format(PyExc_TypeError, "Cannot implement interface member %s", method);
+                FREE_INTERFACES(); goto fail;
+            }
+            hl_type_fun *sig = hl_zalloc(&p->context.alloc, (int)sizeof(hl_type_fun));
+            hl_type *sig_type = hl_zalloc(&p->context.alloc, (int)sizeof(hl_type));
+            hl_type **sig_args = hl_malloc(&p->context.alloc, (int)sizeof(hl_type*) * (field->t->fun->nargs + 1));
+            if(!sig || !sig_type || !sig_args) { FREE_INTERFACES(); PyErr_NoMemory(); goto fail; }
+            sig_type->kind = HFUN;
+            sig_type->fun = sig;
+            sig->nargs = field->t->fun->nargs + 1;
+            sig->args = sig_args;
+            sig_args[0] = &p->type;
+            memcpy(sig_args + 1, field->t->fun->args, sizeof(hl_type*) * field->t->fun->nargs);
+            sig->ret = field->t->fun->ret;
+            if(check_signature(sig_type) < 0) { FREE_INTERFACES(); goto fail; }
+            NativeCall *c = calloc(1, sizeof(*c));
+            if(!c) { FREE_INTERFACES(); PyErr_NoMemory(); goto fail; }
+            c->signature = sig_type;
+            c->callable = Py_NewRef(value);
+            c->findex = slot;
+            c->hash = hash;
+            c->next = p->methods;
+            p->methods = c;
+            c->code = hl_jit_python_adapter(c->signature, c, false, &c->codesize);
+            if(!c->code) { FREE_INTERFACES(); PyErr_NoMemory(); goto fail; }
+            new_ptrs[slot] = c->code;
+            new_types[slot] = sig_type;
+            proto[slot].name = field->name;
+            proto[slot].hashed_name = hash;
+            proto[slot].findex = slot;
+            proto[slot].pindex = base_rt->nproto + slot;
+            slot++;
+        }
+        if(slot > 0) {
+            p->object.proto = proto;
+            p->object.nproto = slot;
+            p->context.functions_ptrs = new_ptrs;
+            p->context.functions_types = new_types;
+        }
+        pos = 0; /* replayed for the override pass below */
+    }
+    FREE_INTERFACES();
+#undef FREE_INTERFACES
+
     hl_runtime_obj *rt = hl_get_obj_proto(&p->type);
     p->lifetime_offset = rt->fields_indexes[rt->nfields - 1];
     while(PyDict_Next(overrides, &pos, &key, &value)) {
@@ -523,7 +644,15 @@ PyObject *hlmod_py_create_subclass(PyObject *self, PyObject *args) {
         if(!method) goto fail;
         int hash = hl_hash_utf8(method);
         hl_function *f = find_method(base, hash);
-        if(!f || !PyCallable_Check(value)) {
+        if(!f) {
+            /* Already wired up as a brand-new interface method above, or
+               genuinely invalid - method_lookup only finds real proto/field
+               entries, so a hit here means the synthesis pass handled it. */
+            if(method_lookup(rt, hash)) continue;
+            PyErr_Format(PyExc_TypeError, "Cannot override HL member %s", method);
+            goto fail;
+        }
+        if(!PyCallable_Check(value)) {
             PyErr_Format(PyExc_TypeError, "Cannot override HL member %s", method);
             goto fail;
         }
