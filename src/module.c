@@ -552,6 +552,14 @@ static void *resolve_library( const char *lib, bool is_opt ) {
     } else if( !is_opt ) {
 #	ifndef HL_WIN
 		printf("[hlmod] %s\n", dlerror());
+#	else
+		DWORD err = GetLastError();
+		char msg[512];
+		if( FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM|FORMAT_MESSAGE_IGNORE_INSERTS,NULL,err,0,msg,sizeof(msg),NULL) == 0 )
+			msg[0] = 0;
+		printf("[hlmod] %s: error %lu: %s\n", tmp, (unsigned long)err, msg);
+		if( err == ERROR_MOD_NOT_FOUND )
+			printf("[hlmod] (the .hdll itself may be missing, or one of the DLLs it imports - SDL2.dll for sdl.hdll, OpenAL32.dll for openal.hdll - is not next to hl.exe)\n");
 #	endif
 		hl_fatal1("Failed to load library %s",tmp);
 	}
