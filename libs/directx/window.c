@@ -776,40 +776,108 @@ HL_PRIM void HL_NAME(win_destroy)(dx_window *win) {
 	free(buf);
 }
 
-HL_PRIM bool HL_NAME(win_get_next_event)( dx_window *win, dx_event *e ) {
+// dx.Event's field set has grown over the years (mouseXRel/mouseYRel, scanCode,
+// dropFile). Games ship the hldx Haxe classes they were compiled against, so
+// memcpy'ing our dx_event straight into the caller's object only works when the
+// game's dx.Event happens to match this hdll exactly: an older layout (Evoland 2
+// has no mouseXRel/mouseYRel/dropFile) both shifts every field past mouseY and
+// writes past the end of the GC allocation. Resolve the offsets from the object's
+// own runtime type instead and write field by field, skipping fields it lacks.
+typedef struct {
+	hl_type *t;
+	int type, mouseX, mouseY, mouseXRel, mouseYRel, button, wheelDelta, state;
+	int keyCode, scanCode, keyRepeat, controller, value, dropFile;
+} dx_event_offsets;
+
+static dx_event_offsets event_offsets = { 0 };
+
+static int event_field_offset( hl_type *t, const char *name, hl_type_kind kind ) {
+	int hash = hl_hash_utf8(name);
+	hl_runtime_obj *rt = hl_get_obj_rt(t);
+	while( rt ) {
+		hl_field_lookup *f = hl_lookup_find(rt->lookup,rt->nlookup,hash);
+		// field_index <= 0 means a method, not a data field
+		if( f ) return (f->field_index > 0 && f->t->kind == kind) ? f->field_index : -1;
+		rt = rt->parent;
+	}
+	return -1;
+}
+
+static dx_event_offsets *get_event_offsets( vdynamic *e ) {
+	dx_event_offsets *o = &event_offsets;
+	if( o->t == e->t ) return o;
+	if( e->t->kind != HOBJ ) hl_error("dx.Event must be a class instance");
+#	define EVENT_FIELD(name,kind) o->name = event_field_offset(e->t,#name,kind)
+	EVENT_FIELD(type,HI32);
+	EVENT_FIELD(mouseX,HI32);
+	EVENT_FIELD(mouseY,HI32);
+	EVENT_FIELD(mouseXRel,HI32);
+	EVENT_FIELD(mouseYRel,HI32);
+	EVENT_FIELD(button,HI32);
+	EVENT_FIELD(wheelDelta,HI32);
+	EVENT_FIELD(state,HI32);
+	EVENT_FIELD(keyCode,HI32);
+	EVENT_FIELD(scanCode,HI32);
+	EVENT_FIELD(keyRepeat,HBOOL);
+	EVENT_FIELD(controller,HI32);
+	EVENT_FIELD(value,HI32);
+	EVENT_FIELD(dropFile,HBYTES);
+#	undef EVENT_FIELD
+	o->t = e->t;
+	return o;
+}
+
+HL_PRIM bool HL_NAME(win_get_next_event)( dx_window *win, vdynamic *e ) {
 	dx_events *buf = get_events(win);
-	hl_type *save;
+	dx_event_offsets *o = get_event_offsets(e);
+	dx_event *src;
+#	define SET_INT(name) if( o->name >= 0 ) *(int*)((char*)e + o->name) = (int)src->name
 	if( !buf ) {
-		e->type = Quit;
+		if( o->type >= 0 ) *(int*)((char*)e + o->type) = Quit;
 		return true;
 	}
 	if( buf->next_event == buf->event_count ) {
 		buf->next_event = buf->event_count = 0;
 		return false;
 	}
-	save = e->t;
-	memcpy(e,&buf->events[buf->next_event++],sizeof(dx_event));
-	if ( e->type == DropFile ) {
+	src = &buf->events[buf->next_event++];
+	if ( src->type == DropFile ) {
 		// See WM_DROPFILES comment regarding GC
-		vbyte* unmanaged = e->dropFile;
-		e->dropFile = hl_copy_bytes(unmanaged, e->value);
+		vbyte* unmanaged = src->dropFile;
+		src->dropFile = NULL;
+		if( o->dropFile >= 0 ) *(vbyte**)((char*)e + o->dropFile) = hl_copy_bytes(unmanaged, src->value);
 		free(unmanaged);
-		buf->events[buf->next_event - 1].dropFile = NULL;
+	} else if( o->dropFile >= 0 ) {
+		*(vbyte**)((char*)e + o->dropFile) = NULL;
 	}
-	e->t = save;
+	SET_INT(type);
+	SET_INT(mouseX);
+	SET_INT(mouseY);
+	SET_INT(mouseXRel);
+	SET_INT(mouseYRel);
+	SET_INT(button);
+	SET_INT(wheelDelta);
+	SET_INT(state);
+	SET_INT(keyCode);
+	SET_INT(scanCode);
+	SET_INT(controller);
+	SET_INT(value);
+	if( o->keyRepeat >= 0 ) *(bool*)((char*)e + o->keyRepeat) = src->keyRepeat;
+#	undef SET_INT
 	return true;
 }
 
-// TODO: this is changed to match the mt fork. do games actually rely on having the new version of this function? if so, this will have to be reverted.
-HL_PRIM void HL_NAME(win_clip_cursor)(dx_window *win) {
-	capture_mouse = (win != NULL);
-    if (win) {
-	    updateClipCursor(win);
-    } else if (cur_clip_cursor_window) {
-        updateClipCursor(cur_clip_cursor_window);
-    } else {
-		ClipCursor(NULL);
-	}
+HL_PRIM void HL_NAME(win_clip_cursor)(dx_window *win, bool enable) {
+	capture_mouse = enable;
+	updateClipCursor(win);
+}
+
+// hldx before the `enable` flag: a window clips the cursor, null releases it.
+HL_PRIM void HL_NAME(win_clip_cursor_v1)(dx_window *win) {
+	if( win )
+		HL_NAME(win_clip_cursor)(win,true);
+	else
+		HL_NAME(win_clip_cursor)(cur_clip_cursor_window,false);
 }
 
 HL_PRIM bool HL_NAME(set_cursor_pos)( int x, int y ) {
@@ -956,7 +1024,8 @@ DEFINE_PRIM(_F64, win_get_opacity, TWIN);
 DEFINE_PRIM(_BOOL, win_set_opacity, TWIN _F64);
 DEFINE_PRIM(_VOID, win_destroy, TWIN);
 DEFINE_PRIM(_BOOL, win_get_next_event, TWIN _DYN);
-DEFINE_PRIM(_VOID, win_clip_cursor, TWIN);
+DEFINE_PRIM(_VOID, win_clip_cursor, TWIN _BOOL);
+DEFINE_PRIM_WITH_NAME(_VOID, win_clip_cursor_v1, TWIN, win_clip_cursor__v1);
 DEFINE_PRIM(_BOOL, set_cursor_pos, _I32 _I32);
 DEFINE_PRIM(_BOOL, win_set_cursor_pos, TWIN _I32 _I32);
 DEFINE_PRIM(_BOOL, win_set_relative_mouse_mode, TWIN _BOOL);

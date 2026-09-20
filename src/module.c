@@ -722,6 +722,34 @@ h_bool hl_module_init_vtune( hl_module *m ) {
 }
 #endif
 
+/*
+	Games ship the Haxe bindings of the hdll they were built against, so a
+	primitive whose C signature changed upstream (hldx's win_clip_cursor gained
+	an `enable` flag, create_depth_stencil_view a `readOnly` flag, ...) can no
+	longer be bound for older bytecode. An hdll may therefore export legacy
+	signatures of a primitive alongside the current one, as hlp_<name>__v1,
+	hlp_<name>__v2, ...; we bind the first variant matching the bytecode.
+*/
+#define HL_MAX_NATIVE_VARIANTS 4
+
+static void *resolve_native_variant( void *libHandler, const char *name, const char *want, int *version ) {
+	char tmp[256];
+	int v;
+	for(v=1;v<=HL_MAX_NATIVE_VARIANTS;v++) {
+		void *f, *ptr;
+		const char *sign = NULL;
+		if( snprintf(tmp,sizeof(tmp),"hlp_%s__v%d",name,v) >= (int)sizeof(tmp) ) return NULL;
+		f = dlsym(libHandler,tmp);
+		if( f == NULL ) return NULL; // variants are numbered without holes
+		ptr = ((void *(*)( const char **p ))f)(&sign);
+		if( sign && memcmp(sign,want,strlen(sign)+1) == 0 ) {
+			*version = v;
+			return ptr;
+		}
+	}
+	return NULL;
+}
+
 static void hl_module_init_natives( hl_module *m ) {
 	char tmp[256];
 	int i;
@@ -762,8 +790,14 @@ static void hl_module_init_natives( hl_module *m ) {
 		p = tmp;
 		append_type(&p,n->t);
 		*p++ = 0;
-		if( sign && memcmp(sign,tmp,strlen(sign)+1) != 0 )
-			hl_fatal4("Invalid signature for function %s@%s : %s required but %s found in hdll",n->lib,n->name,tmp,sign);
+		if( sign && memcmp(sign,tmp,strlen(sign)+1) != 0 ) {
+			int version = 0;
+			void *alt = resolve_native_variant(libHandler,n->name,tmp,&version);
+			if( alt == NULL )
+				hl_fatal4("Invalid signature for function %s@%s : %s required but %s found in hdll",n->lib,n->name,tmp,sign);
+			printf("[hlmod] %s@%s: bound legacy ABI variant v%d (%s)\n",n->lib,n->name,version,tmp);
+			m->functions_ptrs[n->findex] = alt;
+		}
 	}
 }
 
