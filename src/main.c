@@ -195,7 +195,21 @@ int main(int argc, pchar *argv[]) {
 	hl_sys_init((void**)argv,argc,file);
 	hl_register_thread(&ctx);
 	ctx.file = file;
-	ctx.code = load_code(file, &error_msg, true);
+	const char* mods_directory = getenv("HLMOD_MODS_DIR");
+	if (mods_directory == NULL) mods_directory = "./mods";
+	pchar *patched_file = NULL;
+	char original_sha[65] = {0};
+	if( !hlmod_prepare_bytecode(file, mods_directory, &patched_file, original_sha) )
+		return 1;
+	ctx.code = load_code(patched_file != NULL ? patched_file : file, &error_msg, true);
+	if( patched_file != NULL ) PyMem_Free(patched_file);
+	if( original_sha[0] != 0 ) {
+		/* The game runs from a patched copy, but it is still the same game:
+		 * profile matching, the stub cache and assert_code_sha all key on
+		 * the original file's hash. */
+		memcpy(g_code_sha256, original_sha, sizeof(original_sha));
+		printf("[hlmod] Running patched bytecode; original SHA256: %s\n", g_code_sha256);
+	}
 	if( ctx.code == NULL ) {
 		if( error_msg ) printf("%s\n", error_msg);
 		return 1;
@@ -224,8 +238,6 @@ int main(int argc, pchar *argv[]) {
         PyErr_Print();
         goto shutdown;
     }
-    const char* mods_directory = getenv("HLMOD_MODS_DIR");
-    if (mods_directory == NULL) mods_directory = "./mods";
 #ifndef NO_STUBGEN
     if (!hlmod_generate_stubs(ctx.code, mods_directory)) goto shutdown;
 #endif

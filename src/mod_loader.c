@@ -1,4 +1,5 @@
 #include "mod_loader.h"
+#include <string.h>
 
 #include <hlmod_embedded.h>
 #include <stdio.h>
@@ -71,5 +72,82 @@ bool load_mod(PyObject *framework, PyObject *info) {
         return false;
     }
     Py_DECREF(mod);
+    return true;
+}
+
+static PyObject *path_to_py(const pchar *file) {
+#ifdef HL_WIN
+    return PyUnicode_FromWideChar((const wchar_t *)file, -1);
+#else
+    return PyUnicode_DecodeFSDefault((const char *)file);
+#endif
+}
+
+/* Returns a PyMem-allocated native path for `text`, or NULL with an exception set. */
+static pchar *path_from_py(PyObject *text) {
+#ifdef HL_WIN
+    return (pchar *)PyUnicode_AsWideCharString(text, NULL);
+#else
+    PyObject *bytes = PyUnicode_EncodeFSDefault(text);
+    if (bytes == NULL) return NULL;
+    char *source = NULL;
+    Py_ssize_t length = 0;
+    if (PyBytes_AsStringAndSize(bytes, &source, &length) < 0) { Py_DECREF(bytes); return NULL; }
+    char *copy = (char *)PyMem_Malloc((size_t)length + 1);
+    if (copy != NULL) { memcpy(copy, source, (size_t)length); copy[length] = 0; }
+    Py_DECREF(bytes);
+    return copy;
+#endif
+}
+
+bool hlmod_prepare_bytecode(const pchar *file, const char *mods_dir, pchar **patched_file, char *original_sha) {
+    *patched_file = NULL;
+    original_sha[0] = 0;
+
+    /* modcore lives in the mods directory, which is not on sys.path yet. */
+    PyObject *sys_path = PySys_GetObject("path");
+    PyObject *mods_path = PyUnicode_FromString(mods_dir);
+    if (sys_path == NULL || mods_path == NULL) { Py_XDECREF(mods_path); PyErr_Print(); return true; }
+    int present = PySequence_Contains(sys_path, mods_path);
+    if (present == 0) PyList_Append(sys_path, mods_path);
+    Py_DECREF(mods_path);
+
+    PyObject *module = PyImport_ImportModule("modcore._patches");
+    if (module == NULL) {
+        fprintf(stderr, "[hlmod] Bytecode patching is unavailable (could not import modcore._patches); "
+                        "launching unpatched:\n");
+        PyErr_Print();
+        return true;
+    }
+    PyObject *py_file = path_to_py(file);
+    PyObject *result = py_file == NULL ? NULL : PyObject_CallMethod(module, "prepare", "Os", py_file, mods_dir);
+    Py_XDECREF(py_file);
+    Py_DECREF(module);
+    if (result == NULL || !PyDict_Check(result)) {
+        fprintf(stderr, "[hlmod] Bytecode patching failed; launching unpatched:\n");
+        if (PyErr_Occurred()) PyErr_Print();
+        Py_XDECREF(result);
+        return true;
+    }
+
+    PyObject *abort_message = PyDict_GetItemString(result, "abort");
+    if (abort_message != NULL && abort_message != Py_None) {
+        Py_DECREF(result);
+        return false; /* `prepare` already printed why */
+    }
+    PyObject *path = PyDict_GetItemString(result, "path");
+    PyObject *sha = PyDict_GetItemString(result, "original_sha256");
+    if (path != NULL && PyUnicode_Check(path) && sha != NULL && PyUnicode_Check(sha)) {
+        const char *sha_text = PyUnicode_AsUTF8(sha);
+        pchar *copy = path_from_py(path);
+        if (sha_text != NULL && strlen(sha_text) == 64 && copy != NULL) {
+            memcpy(original_sha, sha_text, 65);
+            *patched_file = copy;
+        } else {
+            PyMem_Free(copy);
+            PyErr_Clear();
+        }
+    }
+    Py_DECREF(result);
     return true;
 }
