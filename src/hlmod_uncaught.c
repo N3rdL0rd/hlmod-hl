@@ -298,7 +298,14 @@ static void *watchdog_main(void *unused) {
         char *report = NULL;
         lock();
         for (int i = 0; i < MAX_ARMED; i++) {
-            if (g_armed[i].active && now >= g_armed[i].deadline) { report = g_armed[i].report; break; }
+            if (g_armed[i].active && now >= g_armed[i].deadline) {
+                /* Take ownership under the lock: disarm_thread()/arm() free an armed entry's report, and a
+                   handler that returns just as the deadline passes must not free it under write_report(). */
+                report = g_armed[i].report;
+                g_armed[i].report = NULL;
+                g_armed[i].active = false;
+                break;
+            }
         }
         unlock();
         if (report) {
