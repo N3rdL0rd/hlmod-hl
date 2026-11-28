@@ -1,6 +1,7 @@
 #include <hlmod_codegen.h>
 #include <hlmod.h>
 #include <hlmod_embedded.h>
+#include "hlmod_internal.h"
 #include <stdint.h>
 #include <stdio.h>
 
@@ -154,6 +155,13 @@ static PyObject *extract_metadata(hl_code *code) {
         }
         add_debug_location(&ctx, node, func);
         set_item(&ctx, node, "arg_names", names);
+        /* Arguments that are `x:T = default` boxes rather than genuine hl.Ref parameters. */
+        PyObject *boxed = PyList_New(0);
+        for (int j = 0; func->type && func->type->kind == HFUN && j < func->type->fun->nargs && !ctx.failed; j++)
+            if (func->type->fun->args[j]->kind == HREF && hlmod_is_default_box(func, j))
+                append_item(&ctx, boxed, PyLong_FromLong(j));
+        if (boxed && PyList_GET_SIZE(boxed)) set_item(&ctx, node, "default_args", boxed);
+        else Py_XDECREF(boxed);
         append_item(&ctx, functions, node);
     }
     for (int i = 0; i < code->nnatives && !ctx.failed; i++) {

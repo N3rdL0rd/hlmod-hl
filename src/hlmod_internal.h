@@ -67,5 +67,7 @@ void *hlmod_require_pointer(HlPtr *pointer, hl_type_kind kind);
    primitive type (the compiler's encoding of `x:Int = 5` defaults). Returns
    the argument slot, or NULL with TypeError/OverflowError set. */
 void *hlmod_cast_default_box(PyObject *obj, hl_type *ref_type);
+/* True when register `reg` (an argument index) of `f` is the compiler's optional-default `ref<T>` box. */
+bool hlmod_is_default_box(hl_function *f, int reg);
 
 #endif // HLMOD_INTERNAL_H

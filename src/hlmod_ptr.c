@@ -265,7 +265,7 @@ static PyObject *HlHook_get_findex(HlHook *self, void *closure)
    register. The HL type is identical to a genuine `hl.Ref<T>` parameter, so the
    bytecode decides: the register must be null-tested and then dereferenced
    before it is written through, forwarded, stored or returned. */
-static bool hlmod_is_default_box(hl_function *f, int reg)
+bool hlmod_is_default_box(hl_function *f, int reg)
 {
     bool tested = false;
     for (int i = 0; i < f->nops; i++) {
