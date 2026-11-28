@@ -24,6 +24,7 @@ HL_API hl_socket *hl_socket_new(bool udp);
 HL_API bool hl_socket_bind(hl_socket *s, int host, int port);
 HL_API bool hl_socket_listen(hl_socket *s, int n);
 HL_API void hl_socket_close(hl_socket *s);
+HL_API bool hl_socket_shutdown(hl_socket *s, bool r, bool w);
 HL_API hl_socket *hl_socket_accept(hl_socket *s);
 HL_API int hl_socket_send(hl_socket *s, vbyte *buf, int pos, int len);
 HL_API int hl_socket_recv(hl_socket *s, vbyte *buf, int pos, int len);
@@ -124,7 +125,10 @@ static void hlmod_repl_serve_connection(hl_socket *client) {
         }
     }
 done:
-    {
+    /* During shutdown the interpreter is about to be finalized: skip the Python bookkeeping
+     * instead of racing PyGILState_Ensure against Py_FinalizeEx (the connection's namespace dies
+     * with the interpreter anyway). */
+    if (!g_repl_stop_requested) {
         char *ignored = hlmod_repl_call("close_connection", connection_id, NULL);
         free(ignored);
     }
@@ -173,14 +177,23 @@ bool hlmod_repl_start(int port) {
 void hlmod_repl_stop(void) {
     if (g_repl_listen == NULL) return;
     g_repl_stop_requested = true;
-    hl_socket_close(g_repl_listen);
-    if (g_repl_client != NULL) hl_socket_close(g_repl_client);
-    /* Bounded, not indefinite: an idle client can hold the loop inside a
-     * blocking recv() that closing the listen socket alone won't wake.
-     * Closing the client socket above usually breaks it out promptly, but
-     * we must never hang process shutdown waiting on a REPL peer. */
+    /* close() does NOT wake a thread blocked in accept()/recv() on Linux (and would free the fd under it);
+     * shutdown() does. The sockets are closed below / by the connection thread once it has left them. */
+    hl_socket_shutdown(g_repl_listen, true, true);
+    hl_socket *client = g_repl_client;
+    if (client != NULL) hl_socket_shutdown(client, true, true);
+    /* Bounded, not indefinite: we must never hang process shutdown waiting on a REPL peer. */
+    /* The caller holds the GIL (main.c): drop it while waiting, otherwise a connection thread that is
+     * mid-command (or about to enter Python) can never finish and every shutdown burns the full timeout
+     * and then finalizes the interpreter underneath that thread. */
+    PyThreadState *saved = PyGILState_Check() ? PyEval_SaveThread() : NULL;
     for (int waited = 0; !g_repl_stopped && waited < REPL_STOP_WAIT_ITERATIONS; waited++)
         hl_sys_sleep(0.01);
+    if (saved != NULL) PyEval_RestoreThread(saved);
+    if (!g_repl_stopped)
+        fprintf(stderr, "[hlmod] REPL: connection thread did not stop within %d ms; shutting down anyway\n",
+                REPL_STOP_WAIT_ITERATIONS * 10);
+    hl_socket_close(g_repl_listen);
     hl_remove_root(&g_repl_listen);
     hl_remove_root(&g_repl_client);
     g_repl_listen = NULL;
