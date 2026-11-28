@@ -224,7 +224,14 @@ HL_API hl_thread_info *hl_get_thread() {
 	return current_thread;
 }
 
-static void gc_save_context(hl_thread_info *t, void *prev_stack ) {
+// Sanitizer builds: the conservative stack scan reads/copies raw stack bytes including ASAN redzones.
+#if defined(__SANITIZE_ADDRESS__)
+#	define GC_NO_ASAN __attribute__((no_sanitize_address, noinline))
+#else
+#	define GC_NO_ASAN
+#endif
+
+static GC_NO_ASAN void gc_save_context(hl_thread_info *t, void *prev_stack ) {
 	void *stack_cur = &t;
 	setjmp(t->gc_regs);
 	// some compilers (such as clang) might push/pop some callee registers in call
@@ -241,7 +248,11 @@ static void gc_save_context(hl_thread_info *t, void *prev_stack ) {
 	int size = (int)((char*)prev_stack - (char*)stack_cur) / sizeof(void*);
 	if( size > HL_MAX_EXTRA_STACK ) hl_fatal("GC_SAVE_CONTEXT");
 	t->extra_stack_size = size;
+#	ifdef __SANITIZE_ADDRESS__
+	for(int i=0;i<size;i++) t->extra_stack_data[i] = ((void**)prev_stack)[i];
+#	else
 	memcpy(t->extra_stack_data, prev_stack, size*sizeof(void*));
+#	endif
 }
 
 #ifndef HL_THREADS
@@ -803,7 +814,7 @@ static int gc_flush_mark( gc_mstack *stack ) {
 	return count;
 }
 
-static void gc_mark_stack( void *start, void *end ) {
+static GC_NO_ASAN void gc_mark_stack( void *start, void *end ) {
 	GC_STACK_BEGIN(&global_mark_stack);
 	void **stack_head = (void**)start;
 	while( stack_head < (void**)end ) {

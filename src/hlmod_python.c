@@ -609,7 +609,7 @@ PyObject *hlmod_py_create_subclass(PyObject *self, PyObject *args) {
             sig->nargs = field->t->fun->nargs + 1;
             sig->args = sig_args;
             sig_args[0] = &p->type;
-            memcpy(sig_args + 1, field->t->fun->args, sizeof(hl_type*) * field->t->fun->nargs);
+            if(field->t->fun->nargs) memcpy(sig_args + 1, field->t->fun->args, sizeof(hl_type*) * field->t->fun->nargs);
             sig->ret = field->t->fun->ret;
             if(check_signature(sig_type) < 0) { FREE_INTERFACES(); goto fail; }
             NativeCall *c = calloc(1, sizeof(*c));
@@ -773,7 +773,7 @@ static vclosure *make_callback(PyObject *callable, hl_type *signature, bool vari
         a->full_fun.args = malloc(sizeof(hl_type*) * a->full_fun.nargs);
         if(!a->full_fun.args) { free(a); PyErr_NoMemory(); return NULL; }
         a->full_fun.args[0] = &hlt_bytes;
-        memcpy(a->full_fun.args + 1, signature->fun->args, sizeof(hl_type*) * signature->fun->nargs);
+        if(signature->fun->nargs) memcpy(a->full_fun.args + 1, signature->fun->args, sizeof(hl_type*) * signature->fun->nargs);
         a->code = hl_jit_python_adapter(signature, NULL, true, &a->codesize);
         if(!a->code) { free(a->full_fun.args); free(a); PyErr_NoMemory(); return NULL; }
         a->next = adapters;

@@ -135,6 +135,9 @@ static uchar *module_resolve_symbol( void *addr, uchar *out, int *outSize ) {
 	return hl_module_resolve_symbol_full(addr,out,outSize,NULL);
 }
 
+#ifdef __SANITIZE_ADDRESS__
+__attribute__((no_sanitize_address)) // conservative raw stack walk reads ASAN redzones
+#endif
 int hl_module_capture_stack_range( void *stack_top, void **stack_ptr, void **out, int size ) {
 #if defined(HL_64) && defined(HL_WIN)
 #else

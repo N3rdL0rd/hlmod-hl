@@ -1,0 +1,27 @@
+# UBSAN suppressions for the sanitized `hl` (see tests/sanitize/README.md).
+# Only upstream HashLink code that is undefined by the letter of the C standard but
+# intentional / benign on x86-64 is listed. hlmod's own files (hlmod_*.c, profile.c,
+# hlmod_uncaught.c, native_hook.c, mod_loader.c, main.c, py_module.c, ...) are never listed.
+
+# JIT emits x86 machine code through unaligned `*(int*)(ptr) = v` stores into the code buffer.
+# Unaligned stores are valid on x86-64 and the emitted bytes are what the CPU executes.
+alignment:src/jit.c
+
+# jit.c computes structure field offsets with `(int)(int_val)&((T*)0)->field`, an offsetof idiom.
+null:src/jit.c
+# memcpy(dst, NULL, 0) with an empty list in upstream code: harmless, length is zero.
+nonnull-attribute:src/jit.c
+nonnull-attribute:src/gc.c
+nonnull-attribute:src/module.c
+nonnull-attribute:src/std/obj.c
+
+# Hash / PRNG / digest arithmetic that relies on wrap-around of signed int (the result is
+# only ever used as a bit pattern).
+signed-integer-overflow:src/std/obj.c
+shift-base:src/std/obj.c
+shift-base:src/std/random.c
+shift-base:src/sha256.c
+shift-base:src/code.c
+# Bytecode reader / JIT register encoding / GC page math: `x << 24` on int, `-1 << n`, `1 << 31`.
+shift-base:src/jit.c
+shift-base:src/gc.c
