@@ -370,9 +370,19 @@ PyObject *hlmod_invoke(vclosure *closure, PyObject *arguments, int original, int
 {
     hl_type_fun *fun = closure->t->fun;
     int nargs = fun->nargs;
+    /* Variadic closures (Reflect.makeVarArgs: hscript functions, Dynamic callbacks) have
+       nargs == -1: any argument count, every argument and the result boxed as Dynamic. */
+    bool variadic = nargs < 0;
+    if (variadic) {
+        nargs = (int)PyTuple_GET_SIZE(arguments);
+        if (nargs > HL_MAX_ARGS) {
+            PyErr_Format(PyExc_ValueError, "HL dynamic calls support at most %d arguments.", HL_MAX_ARGS);
+            return NULL;
+        }
+    }
     /* std/fun.c and jit.c marshal dynamic calls in HL_MAX_ARGS-sized arrays. */
-    int bound = closure->hasValue && fun->parent != NULL;
-    if (nargs < 0 || nargs + bound > HL_MAX_ARGS) {
+    int bound = !variadic && closure->hasValue && fun->parent != NULL;
+    if (nargs + bound > HL_MAX_ARGS) {
         char function[256], parameter[8];
         hlmod_describe_parameter(hlmod_function_for_closure(closure, direct), 0, function, sizeof(function), parameter, sizeof(parameter));
         PyErr_Format(PyExc_ValueError, "%s takes %d arguments%s; HL dynamic calls support at most %d arguments including a bound receiver.",
@@ -385,6 +395,12 @@ PyObject *hlmod_invoke(vclosure *closure, PyObject *arguments, int original, int
     }
     vdynamic *values[HL_MAX_ARGS] = {0};
     for (int i = 0; i < nargs; i++) {
+        if (variadic) {
+            void *slot = hlmod_cast_to_hl(PyTuple_GET_ITEM(arguments, i), &hlt_dyn);
+            if (!slot) return NULL;
+            values[i] = *(vdynamic **)slot;
+            continue;
+        }
         if (fun->args[i]->kind == HSTRUCT) {
             PyErr_SetString(PyExc_TypeError, "Struct arguments are unsupported by the HL dynamic dispatcher.");
             return NULL;
@@ -425,6 +441,7 @@ PyObject *hlmod_invoke(vclosure *closure, PyObject *arguments, int original, int
         PyErr_Format(PyExc_RuntimeError, "Haxe call raised: %s", hl_to_utf8(hl_to_string(result)));
         return NULL;
     }
+    if (variadic) return hlmod_cast_to_py(&hlt_dyn, &result);
     if (fun->ret->kind == HVOID || !result) Py_RETURN_NONE;
     return hlmod_cast_to_py(fun->ret, hl_is_dynamic(fun->ret) ? (void *)&result : (void *)&result->v);
 }

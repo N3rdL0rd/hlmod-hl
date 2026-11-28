@@ -63,6 +63,8 @@ void hlmod_python_clear(void **slot);
 void hlmod_python_dispose(void);
 PyObject *hlmod_py_make_callback(PyObject *, PyObject *);
 void *hlmod_python_callback(PyObject *callable, hl_type *signature);
+PyObject *hlmod_py_make_dynamic_callback(PyObject *, PyObject *, PyObject *);
+vclosure *hlmod_python_dynamic_callback(PyObject *callable, int arity);
 void hlmod_python_root(void **slot, bool add);
 void hlmod_python_retain(void);
 int hlmod_python_dispatch(int findex, int nargs, void **args);

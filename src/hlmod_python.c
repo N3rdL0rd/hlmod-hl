@@ -5,6 +5,9 @@
 
 static hl_type type_handle_type = { .kind = HTYPE };
 
+/* Exported by std/fun.c but not declared in hl.h. */
+HL_API vdynamic *hl_make_var_args(vclosure *c);
+
 /* Metadata and executable adapters have module lifetime. Instances and callback
    environments have GC lifetime; the registry never roots an HL allocation. */
 typedef struct NativeCall NativeCall;
@@ -19,6 +22,7 @@ struct NativeCall {
     int codesize;
     int findex;
     int hash;
+    bool variadic; /* signature is (array<dyn>) -> dyn; the array is spread into Python arguments */
     NativeCall *next;
 };
 struct PythonType {
@@ -750,7 +754,7 @@ PyObject *hlmod_py_bind_instance(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
-void *hlmod_python_callback(PyObject *callable, hl_type *signature) {
+static vclosure *make_callback(PyObject *callable, hl_type *signature, bool variadic) {
     Adapter *a;
     if(!PyCallable_Check(callable)) {
         PyErr_SetString(PyExc_TypeError, "Expected a Python callable");
@@ -787,12 +791,84 @@ void *hlmod_python_callback(PyObject *callable, hl_type *signature) {
     memset(call, 0, sizeof(*call));
     call->finalize = callback_finalize;
     call->signature = signature;
+    call->variadic = variadic;
     call->peer = peer;
     peer->callback = call;
     vclosure *closure = hl_alloc_closure_ptr(&a->full_type, a->code, call);
     peer->ptr = closure;
     HASH_ADD_PTR(python_peers, ptr, peer);
     return closure;
+}
+
+void *hlmod_python_callback(PyObject *callable, hl_type *signature) {
+    return make_callback(callable, signature, false);
+}
+
+/* (array<dyn>) -> dyn: the inner callback of a Reflect.makeVarArgs-style closure. */
+static hl_type *variadic_signature(void) {
+    static hl_type type;
+    static hl_type_fun fun;
+    static hl_type *args[1];
+    if(!type.fun) {
+        args[0] = &hlt_array;
+        fun.args = args;
+        fun.ret = &hlt_dyn;
+        fun.nargs = 1;
+        type.kind = HFUN;
+        type.fun = &fun;
+    }
+    return &type;
+}
+
+/* dyn^arity -> dyn, cached for the life of the process. */
+static hl_type *dynamic_signature(int arity) {
+    static hl_type *cache[HL_MAX_ARGS + 1];
+    if(cache[arity]) return cache[arity];
+    hl_type *type = calloc(1, sizeof(*type));
+    hl_type_fun *fun = calloc(1, sizeof(*fun));
+    hl_type **args = calloc(arity ? arity : 1, sizeof(*args));
+    if(!type || !fun || !args) { free(type); free(fun); free(args); PyErr_NoMemory(); return NULL; }
+    for(int i = 0; i < arity; i++) args[i] = &hlt_dyn;
+    fun->args = args;
+    fun->ret = &hlt_dyn;
+    fun->nargs = arity;
+    type->kind = HFUN;
+    type->fun = fun;
+    cache[arity] = type;
+    return type;
+}
+
+/* arity < 0: a variadic closure (what Haxe makes with Reflect.makeVarArgs); any
+   number of Dynamic arguments is accepted and spread into the Python call.
+   arity >= 0: an all-Dynamic closure of exactly that many parameters. */
+vclosure *hlmod_python_dynamic_callback(PyObject *callable, int arity) {
+    if(arity >= 0) {
+        if(arity > HL_MAX_ARGS - 1) {
+            PyErr_Format(PyExc_ValueError, "A Dynamic callback takes at most %d arguments.", HL_MAX_ARGS - 1);
+            return NULL;
+        }
+        hl_type *signature = dynamic_signature(arity);
+        return signature ? make_callback(callable, signature, false) : NULL;
+    }
+    vclosure *inner = make_callback(callable, variadic_signature(), true);
+    return inner ? (vclosure*)hl_make_var_args(inner) : NULL;
+}
+
+PyObject *hlmod_py_make_dynamic_callback(PyObject *self, PyObject *args, PyObject *kwargs) {
+    static char *keywords[] = {"callback", "arity", NULL};
+    PyObject *callable, *arity = Py_None;
+    if(!PyArg_ParseTupleAndKeywords(args, kwargs, "O|O:make_dynamic_callback", keywords, &callable, &arity)) return NULL;
+    int n = -1;
+    if(arity != Py_None) {
+        n = (int)PyLong_AsLong(arity);
+        if(n == -1 && PyErr_Occurred()) return NULL;
+        if(n < 0) {
+            PyErr_SetString(PyExc_ValueError, "arity must be None or a non-negative integer.");
+            return NULL;
+        }
+    }
+    vclosure *closure = hlmod_python_dynamic_callback(callable, n);
+    return closure ? hlmod_ptr_new(closure, closure->t) : NULL;
 }
 
 PyObject *hlmod_py_make_callback(PyObject *self, PyObject *args) {
@@ -934,7 +1010,9 @@ void hlmod_python_invoke(void *context, void **slots, vdynamic *result) {
     hl_blocking(true);
     PyGILState_STATE gil = PyGILState_Ensure();
     hl_blocking(false);
-    PyObject *args = PyTuple_New(signature->fun->nargs);
+    varray *spread = call->variadic ? *(varray**)slots[0] : NULL;
+    int nargs = call->variadic ? (spread ? spread->size : 0) : signature->fun->nargs;
+    PyObject *args = PyTuple_New(nargs);
     PyObject *value = NULL;
     PyObject *owner = NULL;
     PyObject *callable = call->callable;
@@ -948,12 +1026,14 @@ void hlmod_python_invoke(void *context, void **slots, vdynamic *result) {
     bool failed = false;
     int i;
     if(args) {
-        for(i = 0; i < signature->fun->nargs; i++) {
-            PyObject *arg = hlmod_cast_to_py(signature->fun->args[i], slots[i]);
+        for(i = 0; i < nargs; i++) {
+            PyObject *arg = call->variadic
+                ? hlmod_cast_to_py(spread->at, (char*)hl_aptr(spread, char) + (size_t)i * hl_type_size(spread->at))
+                : hlmod_cast_to_py(signature->fun->args[i], slots[i]);
             if(!arg) break;
             PyTuple_SET_ITEM(args, i, arg);
         }
-        if(i == signature->fun->nargs) {
+        if(i == nargs) {
             if(callable) value = PyObject_CallObject(callable, args);
             else PyErr_SetString(PyExc_RuntimeError, "Python callback has been collected");
         }

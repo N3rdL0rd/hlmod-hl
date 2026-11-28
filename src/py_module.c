@@ -18,6 +18,7 @@ static PyMethodDef HlmodMethods[] = {
     {"alloc_obj", hlmod_py_alloc_obj, METH_VARARGS, "Allocate an instance of an HL object type."},
     {"init_obj", hlmod_py_init_obj, METH_VARARGS, "Initialize a preallocated instance with its native constructor."},
     {"bind_instance", hlmod_py_bind_instance, METH_VARARGS, "Bind native object identity to its Python instance."},
+    {"make_dynamic_callback", (PyCFunction)(void(*)(void))hlmod_py_make_dynamic_callback, METH_VARARGS | METH_KEYWORDS, "Create a Dynamic-compatible HL closure (variadic unless arity is given) from a Python callable."},
     {"make_callback", hlmod_py_make_callback, METH_VARARGS, "Create an HL closure from a Python callable and signature."},
     {"array_new", hlmod_py_array_new, METH_VARARGS, "Create a typed HL native array from element type index and iterable."},
     {"array_length", hlmod_py_array_length, METH_VARARGS, "Return a native array's length."},

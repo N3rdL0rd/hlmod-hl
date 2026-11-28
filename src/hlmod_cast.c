@@ -205,7 +205,12 @@ void *hlmod_cast_to_hl(PyObject *obj, hl_type *type)
             if (!pointer) {
                 if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
                     PyErr_Clear();
-                    PyErr_SetString(PyExc_TypeError, "Dynamic needs a scalar or typed native value; callbacks require an explicit signature.");
+                    if (PyCallable_Check(obj)) {
+                        /* A plain callable becomes a variadic closure: the callee may pass any number of arguments. */
+                        vclosure *callback = hlmod_python_dynamic_callback(obj, -1);
+                        return callback ? hlmod_pointer_slot(callback) : NULL;
+                    }
+                    PyErr_SetString(PyExc_TypeError, "Dynamic needs a scalar, a typed native value or a Python callable.");
                 }
                 return NULL;
             }
