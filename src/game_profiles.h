@@ -12,11 +12,18 @@ typedef struct {
     const char *const *bytecode_sha256;    /* known-good hashes for this game's main bytecode, or NULL */
     const char *steam_appid;               /* writes steam_appid.txt next to the exe if missing, or NULL */
     const char *const *boot_exe_names;     /* alternate boot executables to try when hlboot.dat is absent, or NULL */
+    int uncaught_watchdog_seconds;         /* default for `uncaught_watchdog` (hlmod.toml / env still override), 0 = use the global default */
 } HlmodGameProfile;
 
 /* Looks up the profile whose `bytecode_sha256` contains the given hex
  * digest, or NULL if unrecognized. */
 const HlmodGameProfile *hlmod_game_profile_by_sha256(const char *sha256_hex);
+
+/* The profile for the loaded game: matched by bytecode hash, else (for modified
+ * or fixture bytecode) by the case-insensitive name in $HLMOD_GAME_PROFILE.
+ * NULL if neither matches. Only the uncaught-error watchdog default uses the
+ * name override; launch fixups (steam_appid.txt) stay hash-only. */
+const HlmodGameProfile *hlmod_game_profile_current(const char *sha256_hex);
 
 /* Runs the matching profile's post-load launch fixups (currently: writing a
  * missing steam_appid.txt). No-op if no profile matches. */

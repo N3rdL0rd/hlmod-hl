@@ -1046,8 +1046,10 @@ void hlmod_python_invoke(void *context, void **slots, vdynamic *result) {
             if(slot) memcpy(&result->v, slot, hl_type_size(result->t));
         }
     }
+    vdynamic *game_exception = NULL;
     if(!value || PyErr_Occurred()) {
         failed = true;
+        hlmod_python_game_exception(&game_exception);
         error = hlmod_python_take_error();
     }
     Py_XDECREF(value);
@@ -1056,6 +1058,7 @@ void hlmod_python_invoke(void *context, void **slots, vdynamic *result) {
     hl_blocking(true);
     PyGILState_Release(gil);
     hl_blocking(false);
+    if(failed && game_exception) hlmod_python_rethrow_game(&game_exception, error);
     if(failed && hlmod_python_throw_error(error)) {
         /* on_uncaught_error=continue: the overridden method or callback yields
            the default for its return type (void, 0, false or null). */

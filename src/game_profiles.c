@@ -1,5 +1,7 @@
 #include "game_profiles.h"
 
+#include <ctype.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -26,6 +28,12 @@ static const HlmodGameProfile g_hlmod_game_profiles[] = {
         .bytecode_sha256 = g_deadcells_hashes,
         .steam_appid = "588650",
         .boot_exe_names = g_deadcells_boot_exes,
+        /* tool.ErrorHandler (hxd.System.reportError) runs on the throwing thread: it
+         * POSTs the report over HTTPS (sys.Http, cnxTimeout 10 s: connect, then each
+         * TLS handshake read; the response is never read) and Heaps reports a second
+         * time from its loop's catch. Two reports with one timeout each plus DNS slack
+         * exceed 10 s legitimately. See docs/known-issues.md. */
+        .uncaught_watchdog_seconds = 60,
     },
     { 0 },
 };
@@ -37,6 +45,22 @@ const HlmodGameProfile *hlmod_game_profile_by_sha256(const char *sha256_hex) {
         for (int j = 0; hashes[j] != NULL; j++) {
             if (strcmp(sha256_hex, hashes[j]) == 0) return &g_hlmod_game_profiles[i];
         }
+    }
+    return NULL;
+}
+
+const HlmodGameProfile *hlmod_game_profile_current(const char *sha256_hex) {
+    const HlmodGameProfile *profile = sha256_hex ? hlmod_game_profile_by_sha256(sha256_hex) : NULL;
+    if (profile) return profile;
+    const char *name = getenv("HLMOD_GAME_PROFILE");
+    if (!name || !name[0]) return NULL;
+    for (int i = 0; g_hlmod_game_profiles[i].name != NULL; i++) {
+        const char *candidate = g_hlmod_game_profiles[i].name;
+        size_t length = strlen(candidate);
+        if (strlen(name) != length) continue;
+        size_t k = 0;
+        while (k < length && tolower((unsigned char)name[k]) == tolower((unsigned char)candidate[k])) k++;
+        if (k == length) return &g_hlmod_game_profiles[i];
     }
     return NULL;
 }

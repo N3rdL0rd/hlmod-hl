@@ -438,7 +438,7 @@ PyObject *hlmod_invoke(vclosure *closure, PyObject *arguments, int original, int
     hlmod_python_bypass = saved_bypass;
     if (original >= 0) pop_passthrough();
     if (exception) {
-        PyErr_Format(PyExc_RuntimeError, "Haxe call raised: %s", hl_to_utf8(hl_to_string(result)));
+        hlmod_python_raise_haxe(result);
         return NULL;
     }
     if (variadic) return hlmod_cast_to_py(&hlt_dyn, &result);

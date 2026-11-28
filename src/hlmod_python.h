@@ -37,6 +37,18 @@ char *hlmod_python_take_error(void);
    `continue` for an error nothing would receive, where it returns true and the
    caller must produce a default result instead. */
 bool hlmod_python_throw_error(char *error);
+/* Python -> Haxe calls that end in a Haxe exception raise it into Python through
+   hlmod_python_raise_haxe: a RuntimeError that remembers the HL exception (requires
+   the GIL). When such an error escapes the Python callback unchanged,
+   hlmod_python_game_exception (GIL held, error indicator set; call before
+   hlmod_python_take_error) stores the HL exception in `*slot` and roots it, or leaves
+   it NULL for an error Python itself made. The caller then passes the slot and the
+   formatted error text to hlmod_python_rethrow_game, which never returns: the game's
+   own exception travels through the hook chain untouched in every on_uncaught_error
+   mode. */
+void hlmod_python_raise_haxe(vdynamic *exception);
+void hlmod_python_game_exception(vdynamic **slot);
+void hlmod_python_rethrow_game(vdynamic **slot, char *error);
 
 /* Marks a Python->Haxe call made through hl_dyn_call_safe so a throw that lands
    on its trap is recognised as received by Python. Enter before the call, leave after. */

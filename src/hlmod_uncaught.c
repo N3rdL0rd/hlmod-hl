@@ -19,7 +19,16 @@
  *      for an armed thread that neither installs an error handler again (the
  *      game's main loop resumed) nor exits within the timeout; the report text
  *      it writes was built before arming.
+ *
+ * The policy covers errors that ORIGINATE IN PYTHON only. An exception the
+ * game's own code threw (seen by Python as the RuntimeError that
+ * hlmod_python_raise_haxe builds around a failed Python->Haxe call, e.g.
+ * `call_original`) is tagged with the HL exception it carries; when that very
+ * error leaves the hook chain, the bridge rethrows the HL exception untouched in
+ * every mode (hlmod_python_rethrow_game), so a mod that merely hooks a function
+ * never changes whether the game's own `catch` sees its exceptions.
  */
+#include "game_profiles.h"
 #include "hlmod_internal.h"
 #include <hlmod_python.h>
 
@@ -143,6 +152,7 @@ static unsigned g_pending_next;
 static Armed g_armed[MAX_ARMED];
 static int g_mode = MODE_PROPAGATE;
 static int g_watchdog_ms = 10000;
+static char g_watchdog_source[128] = "default"; /* where g_watchdog_ms came from; guarded by lock */
 static char g_crash_dir[1024] = ".";
 static char *g_context; /* mods list etc., pushed by modcore; guarded by lock */
 static volatile int g_watchdog_started;
@@ -192,6 +202,22 @@ static char *format_stack(void) {
     return out.data;
 }
 
+/* Lines of a formatted Python error that name the hook (and mod) it passed through:
+   `_invoke` adds the note "Hook findex N, mod 'id'" to every exception leaving a hook. */
+static bool add_hook_notes(Text *out, const char *error, const char *prefix) {
+    bool any = false;
+    for (const char *line = error; *line;) {
+        const char *end = strchr(line, '\n');
+        size_t length = end ? (size_t)(end - line) : strlen(line);
+        if (length >= 11 && strncmp(line, "Hook findex", 11) == 0) {
+            text_add(out, "%s%.*s\n", prefix, (int)length, line);
+            any = true;
+        }
+        line += length + (end ? 1 : 0);
+    }
+    return any;
+}
+
 static char *build_report(const Pending *error, int mode, int watchdog_ms) {
     Text out = {0};
     time_t now = time(NULL);
@@ -203,16 +229,23 @@ static char *build_report(const Pending *error, int mode, int watchdog_ms) {
 #endif
     char stamp[64];
     strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &local);
+    char source[sizeof g_watchdog_source];
     lock();
     char *context = g_context ? strdup(g_context) : NULL;
+    memcpy(source, g_watchdog_source, sizeof source);
     unlock();
     text_add(&out, "hlmod version: %s\n", HLMOD_VERSION);
     text_add(&out, "bytecode sha256: %s\n", g_code_sha256[0] ? g_code_sha256 : "(unknown)");
     text_add(&out, "error time: %s\n", stamp);
     text_add(&out, "thread: %d\n", error->thread_id);
-    text_add(&out, "on_uncaught_error: %s (watchdog %d ms)\n\n", mode_names[mode], watchdog_ms);
+    text_add(&out, "origin: Python (code run by hlmod), not an exception of the game itself\n");
+    text_add(&out, "on_uncaught_error: %s (watchdog %d ms, from %s)\n\n", mode_names[mode], watchdog_ms, source);
     text_add(&out, "loaded mods:\n%s\n", context ? context : "  (unknown)\n");
-    text_add(&out, "Python error:\n%s\n", error->text);
+    text_add(&out, "Python error (origin: Python):\n%s\n", error->text);
+    Text hooks = {0};
+    if (add_hook_notes(&hooks, error->text, "  ")) text_add(&out, "Mod hooks on the stack:\n%s\n", hooks.data);
+    else text_add(&out, "Mod hooks on the stack: none (a callback, override or other Python code Haxe called)\n\n");
+    free(hooks.data);
     text_add(&out, "HL stack at the point of the error:\n%s", error->stack);
     free(context);
     return out.data;
@@ -372,6 +405,30 @@ static bool take_pending(vdynamic *value, Pending *out) {
     return found;
 }
 
+/* ---- exceptions the bridge itself made from Python errors --------------- */
+
+static vdynamic *g_python_made[MAX_PENDING]; /* GC roots; recent HL exceptions that carry a Python error */
+static unsigned g_python_made_next;
+
+static void mark_python_made(vdynamic *exc) {
+    lock();
+    g_python_made[g_python_made_next++ % MAX_PENDING] = exc;
+    unlock();
+}
+
+/* True for an exception built by hlmod_python_throw_error, or one Haxe code wrapped around it. */
+static bool is_python_made(vdynamic *value) {
+    vdynamic *candidates[3] = {value, unwrap(value, USTR("__nativeException")), unwrap(value, USTR("value"))};
+    bool found = false;
+    lock();
+    for (int i = 0; i < MAX_PENDING && !found; i++) {
+        if (!g_python_made[i]) continue;
+        for (int c = 0; c < 3; c++) if (candidates[c] == g_python_made[i]) found = true;
+    }
+    unlock();
+    return found;
+}
+
 /* ---- hooks into hl_throw ----------------------------------------------- */
 
 static void uncaught_hook(vdynamic *value) {
@@ -399,6 +456,7 @@ static void uncaught_hook(vdynamic *value) {
 
 void hlmod_uncaught_init(void) {
     for (int i = 0; i < MAX_PENDING; i++) hl_add_root(&g_pending[i].exc);
+    for (int i = 0; i < MAX_PENDING; i++) hl_add_root(&g_python_made[i]);
     hl_set_uncaught_hooks(uncaught_hook, disarm_thread, disarm_thread);
 }
 
@@ -408,6 +466,7 @@ bool hlmod_python_throw_error(char *error) {
     if (!error) error = strdup("Python callback failed (unable to format exception)");
     hl_thread_info *t = hl_get_thread();
     vdynamic *exception = hl_alloc_strbytes(USTR("Python callback: %s"), hl_to_utf16(error));
+    mark_python_made(exception);
     if (python_receives(t)) {
         free(error);
         hl_throw(exception);
@@ -418,8 +477,15 @@ bool hlmod_python_throw_error(char *error) {
     char *stack = format_stack();
     Text log = {0};
     text_add(&log, "[hlmod] ==================== UNCAUGHT PYTHON ERROR ====================\n");
+    text_add(&log, "[hlmod] Origin: PYTHON (a hook, override or callback run by hlmod), not an exception of the game itself.\n");
     text_add(&log, "[hlmod] A Python callback raised and nothing in Python caught it (thread %d, on_uncaught_error=%s).\n",
              thread_id, mode_names[mode]);
+    Text hooks = {0};
+    if (add_hook_notes(&hooks, error, "[hlmod]   "))
+        text_add(&log, "[hlmod] Mod hooks on the stack:\n%s", hooks.data);
+    else
+        text_add(&log, "[hlmod] No mod hook was on the stack (a callback, override or other Python code Haxe called).\n");
+    free(hooks.data);
     if (mode == MODE_CONTINUE)
         text_add(&log, "[hlmod] Swallowed: the call returns a default value and the game carries on.\n");
     else if (reaches)
@@ -444,12 +510,94 @@ bool hlmod_python_throw_error(char *error) {
     return false;
 }
 
+/* ---- the game's own exceptions passing back through Python -------------- */
+
+#define GAME_ATTRIBUTE "_hlmod_game_exception"
+#define GAME_CAPSULE "hlmod.game_exception"
+
+typedef struct { vdynamic *exception; } GameCell;
+
+static void game_cell_free(PyObject *capsule) {
+    GameCell *cell = PyCapsule_GetPointer(capsule, GAME_CAPSULE);
+    if (!cell) return;
+    hl_remove_root(&cell->exception);
+    free(cell);
+}
+
+void hlmod_python_raise_haxe(vdynamic *exception) {
+    PyErr_Format(PyExc_RuntimeError, "Haxe call raised: %s", hl_to_utf8(hl_to_string(exception)));
+    if (is_python_made(exception)) return; /* a Python error that came back: still Python's */
+    GameCell *cell = malloc(sizeof *cell);
+    if (!cell) return;
+    cell->exception = exception;
+    hl_add_root(&cell->exception);
+    PyObject *kind, *value, *trace;
+    PyErr_Fetch(&kind, &value, &trace);
+    PyErr_NormalizeException(&kind, &value, &trace);
+    PyObject *capsule = PyCapsule_New(cell, GAME_CAPSULE, game_cell_free);
+    if (capsule && value && PyObject_SetAttrString(value, GAME_ATTRIBUTE, capsule) == 0) Py_DECREF(capsule);
+    else {
+        if (capsule) Py_DECREF(capsule); /* frees the cell */
+        else { hl_remove_root(&cell->exception); free(cell); }
+        PyErr_Clear();
+    }
+    PyErr_Restore(kind, value, trace);
+}
+
+void hlmod_python_game_exception(vdynamic **slot) {
+    *slot = NULL;
+    if (!PyErr_Occurred()) return;
+    PyObject *kind, *value, *trace;
+    PyErr_Fetch(&kind, &value, &trace);
+    PyErr_NormalizeException(&kind, &value, &trace);
+    PyObject *capsule = value ? PyObject_GetAttrString(value, GAME_ATTRIBUTE) : NULL;
+    if (capsule) {
+        GameCell *cell = PyCapsule_GetPointer(capsule, GAME_CAPSULE);
+        if (cell) {
+            *slot = cell->exception;
+            hl_add_root(slot);
+        }
+        Py_DECREF(capsule);
+    }
+    PyErr_Clear();
+    PyErr_Restore(kind, value, trace);
+}
+
+void hlmod_python_rethrow_game(vdynamic **slot, char *error) {
+    hl_thread_info *t = hl_get_thread();
+    int mode = current_mode();
+    bool reaches = t && t->trap_current && (t->trap_current == t->trap_uncaught || t->trap_current->prev == NULL);
+    /* A game exception its own code catches is the game's business: no noise. Only one
+       that goes on to the top-level handler is logged, so the report that follows is
+       attributed to the game and not to the mod whose hook it passed through. */
+    if (reaches) {
+        Text log = {0};
+        text_add(&log, "[hlmod] ==================== GAME EXCEPTION (not a Python error) ====================\n");
+        text_add(&log, "[hlmod] Origin: the GAME. Its own code threw this exception; it passed through a mod hook or callback "
+                       "unchanged and reaches the game's top-level handler next (thread %d; on_uncaught_error=%s does not apply).\n",
+                 current_thread_id(), mode_names[mode]);
+        Text hooks = {0};
+        if (add_hook_notes(&hooks, error, "[hlmod]   ")) text_add(&log, "[hlmod] Mod hooks it passed through:\n%s", hooks.data);
+        free(hooks.data);
+        text_add(&log, "[hlmod] ==============================================================================\n");
+        if (log.data) {
+            fputs(log.data, stderr);
+            fflush(stderr);
+            free(log.data);
+        }
+    }
+    free(error);
+    vdynamic *exception = *slot;
+    hl_remove_root(slot);
+    hl_throw(exception);
+}
+
 /* ---- Python API --------------------------------------------------------- */
 
 PyObject *hlmod_py_set_uncaught_policy(PyObject *self, PyObject *args) {
-    const char *mode_name, *directory;
+    const char *mode_name, *directory, *source = "";
     double seconds;
-    if (!PyArg_ParseTuple(args, "sds:set_uncaught_policy", &mode_name, &seconds, &directory)) return NULL;
+    if (!PyArg_ParseTuple(args, "sds|s:set_uncaught_policy", &mode_name, &seconds, &directory, &source)) return NULL;
     int mode = -1;
     for (int i = 0; i < 3; i++) if (strcmp(mode_name, mode_names[i]) == 0) mode = i;
     if (mode < 0) {
@@ -466,6 +614,7 @@ PyObject *hlmod_py_set_uncaught_policy(PyObject *self, PyObject *args) {
     }
     lock();
     strcpy(g_crash_dir, directory[0] ? directory : ".");
+    snprintf(g_watchdog_source, sizeof g_watchdog_source, "%s", source[0] ? source : "default");
     unlock();
     hlmod_atomic_store_int(&g_watchdog_ms, (int)(seconds * 1000));
     hlmod_atomic_store_int(&g_mode, mode);
@@ -474,6 +623,15 @@ PyObject *hlmod_py_set_uncaught_policy(PyObject *self, PyObject *args) {
 
 PyObject *hlmod_py_uncaught_policy(PyObject *self, PyObject *Py_UNUSED(ignored)) {
     return Py_BuildValue("(sds)", mode_names[current_mode()], hlmod_atomic_load_int(&g_watchdog_ms) / 1000.0, g_crash_dir);
+}
+
+/* The loaded game's profile defaults: `{"name": str, "uncaught_watchdog": float | None}`, or None. */
+PyObject *hlmod_py_game_profile(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    const HlmodGameProfile *profile = hlmod_game_profile_current(g_code_sha256);
+    if (!profile) Py_RETURN_NONE;
+    if (profile->uncaught_watchdog_seconds > 0)
+        return Py_BuildValue("{s:s,s:d}", "name", profile->name, "uncaught_watchdog", (double)profile->uncaught_watchdog_seconds);
+    return Py_BuildValue("{s:s,s:O}", "name", profile->name, "uncaught_watchdog", Py_None);
 }
 
 PyObject *hlmod_py_set_uncaught_context(PyObject *self, PyObject *args) {

@@ -94,8 +94,10 @@ done:
     /* The caller's frame outlives this call only until we return: end every borrow
        first, whether the hook succeeded, raised, or the original threw. */
     if (lease) hlmod_lease_invalidate(lease);
+    vdynamic *game_exception = NULL;
     if (PyErr_Occurred() || !handled) {
         failed = true;
+        hlmod_python_game_exception(&game_exception);
         error = hlmod_python_take_error();
     }
     Py_XDECREF(result);
@@ -107,6 +109,9 @@ done:
     PyGILState_Release(gstate);
     hl_blocking(false);
     if (pointer_rooted) hl_remove_root(&result_pointer);
+    /* The original (game) code threw and the exception came out of the hook chain
+       unchanged: it is the game's, not a Python error, and passes in every mode. */
+    if (failed && game_exception) hlmod_python_rethrow_game(&game_exception, error);
     if (failed && hlmod_python_throw_error(error)) {
         /* on_uncaught_error=continue. A hook that never reached the original
            leaves the call to the original; one that already ran it (or a later
