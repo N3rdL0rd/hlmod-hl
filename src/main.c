@@ -45,6 +45,26 @@
 
 hl_code *g_code = NULL;
 
+/* Environment lookup returning UTF-8 (what Python's PyUnicode_FromString expects); the
+ * ANSI getenv() would hand back code-page bytes for a non-ASCII path on Windows. */
+static const char *hlmod_getenv_utf8(const char *name) {
+#ifdef HL_WIN
+	static char values[4][1024];
+	static int next = 0;
+	wchar_t wide_name[128];
+	const wchar_t *value;
+	char *out;
+	if( MultiByteToWideChar(CP_UTF8,0,name,-1,wide_name,(int)(sizeof(wide_name)/sizeof(wide_name[0]))) == 0 ) return NULL;
+	value = _wgetenv(wide_name);
+	if( value == NULL ) return NULL;
+	out = values[next++ & 3];
+	if( WideCharToMultiByte(CP_UTF8,0,value,-1,out,sizeof(values[0]),NULL,NULL) == 0 ) return NULL;
+	return out;
+#else
+	return getenv(name);
+#endif
+}
+
 typedef struct {
 	pchar *file;
 	hl_code *code;
@@ -196,7 +216,7 @@ int main(int argc, pchar *argv[]) {
 	hl_register_thread(&ctx);
 	hlmod_uncaught_init();
 	ctx.file = file;
-	const char* mods_directory = getenv("HLMOD_MODS_DIR");
+	const char* mods_directory = hlmod_getenv_utf8("HLMOD_MODS_DIR");
 	if (mods_directory == NULL) mods_directory = "./mods";
 	pchar *patched_file = NULL;
 	char original_sha[65] = {0};
@@ -274,7 +294,7 @@ int main(int argc, pchar *argv[]) {
     if (get_mod_load_order(mods_directory, &resolution)) {
         PyObject* load_order_list = PyDict_GetItemString(resolution, "order");
         Py_ssize_t mod_count = PyList_Size(load_order_list);
-        printf("[hlmod] Found %zd mods.\n", mod_count);
+        printf("[hlmod] Found %d mods.\n", (int)mod_count);
 
         PyObject* report = PyDict_GetItemString(resolution, "report");
         if (report != NULL && PyUnicode_Check(report) && PyUnicode_GetLength(report) > 0) {
