@@ -7,7 +7,7 @@
 
 #pragma region Casting
 
-static PyObject *hlmod_wrap_pointer(const char *name, void *ptr, hl_type *type, PyObject *py_class)
+static PyObject *hlmod_wrap_pointer_leased(const char *name, void *ptr, hl_type *type, PyObject *py_class, HlLease *lease)
 {
     PyObject *owned_class = NULL;
     if (!py_class) {
@@ -19,11 +19,20 @@ static PyObject *hlmod_wrap_pointer(const char *name, void *ptr, hl_type *type, 
     }
     PyObject *wrap = name ? Py_NewRef(py_class) : PyObject_GetAttrString(py_class, "_hlmod_wrap");
     PyObject *pointer = wrap ? hlmod_ptr_new(ptr, type) : NULL;
+    if (pointer && lease) {
+        lease->refs++;
+        ((HlPtr *)pointer)->lease = lease;
+    }
     PyObject *result = pointer ? PyObject_CallOneArg(wrap, pointer) : NULL;
     Py_XDECREF(pointer);
     Py_XDECREF(wrap);
     Py_XDECREF(owned_class);
     return result;
+}
+
+static PyObject *hlmod_wrap_pointer(const char *name, void *ptr, hl_type *type, PyObject *py_class)
+{
+    return hlmod_wrap_pointer_leased(name, ptr, type, py_class, NULL);
 }
 
 /* A missing attribute is ordinary, but a descriptor's other errors propagate. */
@@ -40,11 +49,16 @@ HlPtr *hlmod_extract_pointer(PyObject *obj)
         PyErr_SetString(PyExc_TypeError, "Expected a native-created, typed HlPtr; raw addresses are opaque.");
         return NULL;
     }
+    if (!hlmod_lease_check((HlPtr *)pointer)) {
+        Py_DECREF(pointer);
+        return NULL;
+    }
     return (HlPtr *)pointer;
 }
 
 void *hlmod_require_pointer(HlPtr *pointer, hl_type_kind kind)
 {
+    if (!hlmod_lease_check(pointer)) return NULL;
     if (!pointer->type || pointer->type->kind != kind) {
         PyErr_Format(PyExc_TypeError, "Expected a trusted %s pointer.", kind2str(kind));
         return NULL;
@@ -130,8 +144,11 @@ PyObject *hlmod_cast_to_py(hl_type *type, void *ptr)
         return hlmod_wrap_pointer("HlDynObject", value, type, NULL);
     } else if (type->kind == HREF) {
         if (!hl_is_gc_ptr(value)) {
-            PyErr_SetString(PyExc_TypeError, "Stack-backed HL references cannot escape into Python; use HlRef.create with an explicit reference type.");
-            return NULL;
+            if (!g_cast_lease) {
+                PyErr_SetString(PyExc_TypeError, "Stack-backed HL references can only be received as hook arguments; use HlRef.create with an explicit reference type.");
+                return NULL;
+            }
+            return hlmod_wrap_pointer_leased("HlRef", value, type, NULL, g_cast_lease);
         }
         return hlmod_wrap_pointer("HlRef", value, type, NULL);
     }
@@ -190,6 +207,11 @@ void *hlmod_cast_to_hl(PyObject *obj, hl_type *type)
                     PyErr_Clear();
                     PyErr_SetString(PyExc_TypeError, "Dynamic needs a scalar or typed native value; callbacks require an explicit signature.");
                 }
+                return NULL;
+            }
+            if (pointer->lease) {
+                Py_DECREF(pointer);
+                PyErr_SetString(PyExc_TypeError, "A stack-backed reference cannot be stored as Dynamic; it is only valid during the native call.");
                 return NULL;
             }
             inner = pointer->type;
@@ -292,6 +314,11 @@ void *hlmod_cast_to_hl(PyObject *obj, hl_type *type)
             }
             PyErr_Format(PyExc_TypeError, "Expected a typed native %s value, not %s.", kind2str(type->kind), Py_TYPE(obj)->tp_name);
         }
+        return NULL;
+    }
+    if (pointer->lease && !(g_cast_leased_args && type->kind == HREF)) {
+        Py_DECREF(pointer);
+        PyErr_SetString(PyExc_TypeError, "A stack-backed reference can only be passed on as a by-reference call argument; it is only valid during the native call.");
         return NULL;
     }
     hl_type *actual = pointer->type;

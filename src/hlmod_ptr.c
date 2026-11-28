@@ -65,9 +65,49 @@ PyObject *hlmod_ptr_new(void *ptr, hl_type *type)
     return (PyObject *)self;
 }
 
+HlLease *g_cast_lease = NULL;
+bool g_cast_leased_args = false;
+
+HlLease *hlmod_lease_new(void)
+{
+    HlLease *lease = malloc(sizeof(HlLease));
+    if (!lease) { PyErr_NoMemory(); return NULL; }
+    lease->refs = 1;
+    lease->valid = true;
+    lease->thread = PyThread_get_thread_ident();
+    return lease;
+}
+
+void hlmod_lease_release(HlLease *lease)
+{
+    if (--lease->refs == 0) free(lease);
+}
+
+void hlmod_lease_invalidate(HlLease *lease)
+{
+    lease->valid = false;
+    hlmod_lease_release(lease);
+}
+
+bool hlmod_lease_check(HlPtr *pointer)
+{
+    HlLease *lease = pointer->lease;
+    if (!lease) return true;
+    if (!lease->valid) {
+        PyErr_SetString(PyExc_RuntimeError, "reference is no longer valid: it was only lent for the duration of the native call");
+        return false;
+    }
+    if (lease->thread != PyThread_get_thread_ident()) {
+        PyErr_SetString(PyExc_RuntimeError, "reference is only valid on the thread that made the native call");
+        return false;
+    }
+    return true;
+}
+
 static void HlPtr_dealloc(HlPtr *self)
 {
     PyObject_GC_UnTrack(self);
+    if (self->lease) hlmod_lease_release(self->lease);
     if (self->root) {
         hlmod_python_root(self->root, false);
         hl_remove_root(self->root);
@@ -289,7 +329,10 @@ static void *hlmod_cast_argument(vclosure *closure, int direct, int position, in
     HlPtr *native = hlmod_extract_pointer(item);
     if (native) {
         Py_DECREF(native);
-        return hlmod_cast_to_hl(item, type);
+        g_cast_leased_args = true;
+        void *slot = hlmod_cast_to_hl(item, type);
+        g_cast_leased_args = false;
+        return slot;
     }
     if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return NULL;
     PyErr_Clear();

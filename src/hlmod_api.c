@@ -735,7 +735,7 @@ static void *hlmod_ref(HlPtr *pointer)
 {
     void *value = hlmod_require_pointer(pointer, HREF);
     if (!value || !hlmod_value_layout(pointer->type->tparam)) return NULL;
-    if (!pointer->root) {
+    if (!pointer->root && !pointer->lease) {
         PyErr_SetString(PyExc_TypeError, "Stack-backed HL references have no safe escaping lifetime.");
         return NULL;
     }

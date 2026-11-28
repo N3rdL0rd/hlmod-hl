@@ -11,12 +11,22 @@
 #define HLMOD_VERSION "0.0.1a"
 #define HLMOD_DEBUG
 
+/* Validity token for a pointer into a native caller's stack frame: shared by
+ * the hook invocation that lends it and every HlPtr wrapping it. All fields
+ * are touched only with the GIL held. */
+typedef struct HlLease {
+    size_t refs;
+    bool valid;
+    unsigned long thread; /* Python thread id that owns the borrowed frame. */
+} HlLease;
+
 typedef struct {
     PyObject_HEAD
     void* ptr;
     int kind;
     hl_type *type; /* NULL for explicitly constructed, opaque raw pointers. */
     void **root;
+    HlLease *lease; /* Non-NULL: ptr is a stack slot borrowed for one native call. */
 } HlPtr;
 
 extern PyTypeObject HlPtrType;

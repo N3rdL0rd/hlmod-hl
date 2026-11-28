@@ -39,6 +39,7 @@ int jit_dispatch_hook(int findex, int nargs, void **args)
     bool failed = false;
     char *error = NULL;
     PyObject *arguments = NULL, *result = NULL;
+    HlLease *lease = NULL;
     hl_type *type = hlmod_function_type(findex);
     if (!type) goto done;
     hl_type_fun *fun = type->fun;
@@ -52,11 +53,20 @@ int jit_dispatch_hook(int findex, int nargs, void **args)
     if (!hook) goto done;
     hook->findex = findex;
     PyTuple_SET_ITEM(arguments, 0, (PyObject *)hook);
+    /* By-reference arguments usually point into the caller's stack frame: lend
+       them to Python under a lease that ends when this dispatch returns. */
+    for (int i = 0; i < nargs; i++) if (fun->args[i]->kind == HREF) {
+        lease = hlmod_lease_new();
+        if (!lease) goto done;
+        break;
+    }
+    g_cast_lease = lease;
     for (int i = 0; i < nargs; i++) {
         PyObject *value = hlmod_cast_to_py(fun->args[i], args[i]);
-        if (!value) goto done;
+        if (!value) { g_cast_lease = NULL; goto done; }
         PyTuple_SET_ITEM(arguments, i + 1, value);
     }
+    g_cast_lease = NULL;
     result = PyObject_CallObject(callback, arguments);
     if (!result) goto done;
     if (fun->ret->kind != HVOID) {
@@ -80,6 +90,9 @@ int jit_dispatch_hook(int findex, int nargs, void **args)
     }
     handled = 1;
 done:
+    /* The caller's frame outlives this call only until we return: end every borrow
+       first, whether the hook succeeded, raised, or the original threw. */
+    if (lease) hlmod_lease_invalidate(lease);
     if (PyErr_Occurred() || !handled) {
         failed = true;
         error = hlmod_python_take_error();

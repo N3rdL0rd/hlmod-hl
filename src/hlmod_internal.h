@@ -48,6 +48,18 @@ PyObject *hlmod_py_make_hlcallable(vclosure *cl);
 PyObject *hlmod_py_make_hlvirtual(void *ptr, hl_type *type);
 PyObject *hlmod_invoke(vclosure *closure, PyObject *arguments, int original, int direct);
 
+/* Stack-reference leases (hlmod_ptr.c). `hlmod_lease_check` raises
+   RuntimeError and returns false when the borrowed frame is gone or the
+   caller is on another thread. */
+HlLease *hlmod_lease_new(void);
+void hlmod_lease_release(HlLease *lease);
+void hlmod_lease_invalidate(HlLease *lease); /* ends the borrow and drops the creator's reference */
+bool hlmod_lease_check(HlPtr *pointer);
+/* While set, hlmod_cast_to_py wraps stack-backed HREF values under this lease. */
+extern HlLease *g_cast_lease;
+/* While set, hlmod_cast_to_hl lets a leased reference through for an HREF parameter. */
+extern bool g_cast_leased_args;
+
 /* Cross-file helpers defined in hlmod_cast.c. */
 HlPtr *hlmod_extract_pointer(PyObject *obj);
 void *hlmod_require_pointer(HlPtr *pointer, hl_type_kind kind);
