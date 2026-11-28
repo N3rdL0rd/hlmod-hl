@@ -568,8 +568,12 @@ static void op( jit_ctx *ctx, CpuOp o, preg *a, preg *b, bool mode64 ) {
 		ERRIF(f->r_mem == 0);
 		OP(f->r_mem);
 		break;
-	case ID2(RCPU,RCPU):
 	case ID2(RFPU,RFPU):
+		// REX.W is meaningless (ignored by the CPU) on xmm-to-xmm instructions, but Valgrind refuses to
+		// decode e.g. `comisd`/`xorpd` with it, which made JIT-compiled float code unusable under memcheck.
+		r64 &= ~8;
+		// fallthrough
+	case ID2(RCPU,RCPU):
 		ERRIF( f->r_mem == 0 );
 		if( a->id > 7 ) r64 |= 4;
 		if( b->id > 7 ) r64 |= 1;
