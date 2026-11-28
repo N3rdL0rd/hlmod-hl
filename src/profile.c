@@ -290,6 +290,11 @@ static void read_thread_data( thread_handle *t ) {
 	pause_thread(t, false);
 #else
 	int size = (int)((unsigned char*)t->inf->stack_top - (unsigned char*)stack);
+	if( size <= 0 ) {
+		// the stack pointer is not below the registered stack top (e.g. a mis-registered thread): nothing to vouch for
+		pause_thread(t,false);
+		return;
+	}
 	if( size > MAX_STACK_SIZE-32 ) size = MAX_STACK_SIZE-32;
 #if defined(HL_WIN_DESKTOP) && defined(HL_VCC)
 	// it seems we rarely can't make a first read on the thread stack, let's ignore errors and wait.
@@ -574,13 +579,24 @@ static int write_names( thread_handle *h, FILE *f ) {
 	return count;
 }
 
+/* `filename` is UTF-8 (it comes from Python): the ANSI fopen() cannot open a non-ASCII path on Windows. */
+static FILE *profile_fopen( const char *filename ) {
+#	ifdef HL_WIN
+	wchar_t wide[1024];
+	if( MultiByteToWideChar(CP_UTF8,0,filename,-1,wide,(int)(sizeof(wide)/sizeof(wide[0]))) == 0 ) return NULL;
+	return _wfopen(wide,L"wb");
+#	else
+	return fopen(filename,"wb");
+#	endif
+}
+
 /* Writes the recorded data to `filename`. Returns the number of samples, or -1 if the file could not be written.
    The sampling thread must not be recording meanwhile (stopped, or paused with its acknowledgement). */
 static int profile_write( const char *filename ) {
 	int bufSize = 1 << 16;
 	char *buf = malloc(bufSize);
 	void **stackOut = malloc(sizeof(void*) * MAX_STACK_COUNT);
-	FILE *f = buf && stackOut ? fopen(filename,"wb") : NULL;
+	FILE *f = buf && stackOut ? profile_fopen(filename) : NULL;
 	if( !f ) {
 		free(buf);
 		free(stackOut);
