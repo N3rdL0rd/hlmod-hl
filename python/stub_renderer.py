@@ -57,7 +57,45 @@ def member_identifier(name: str) -> str:
     return safe
 
 
+HEADER_NAMES = frozenset({
+    "Any", "Callable", "ClassVar", "Never", "TYPE_CHECKING", "hlmod", "HlPtr", "HlArray", "HlBytes",
+    "HlDynObject", "HlEnum", "HlRef", "HlObject", "HlVirtual", "hltype", "hlfunction", "annotations",
+})
+
+RESERVED_NAMES = HEADER_NAMES | GLOBAL_NAMES
+
+# Bump when generated stub content changes without a source or metadata change.
+STUB_FORMAT = 2
+
+
 class Renderer:
+    def shape(self, index: int, depth: int = 2) -> str:
+        """Stable, index-free description of a type, used to name anonymous structures."""
+        t = self.types.get(index)
+        if t is None:
+            return "?"
+        kind = t["kind"]
+        if kind in (OBJ, 18, 17) and t.get("name"):
+            return f"{kind}:{t['name']}"
+        if kind in (14, 19, 22):
+            return f"{kind}<{self.shape(t['param'], depth) if depth else '..'}>"
+        if kind in (FUN, METHOD):
+            if not depth:
+                return "fun"
+            return "fun(" + ",".join(self.shape(a, depth - 1) for a in t["args"]) + ")" + self.shape(t["return"], depth - 1)
+        if kind == VIRTUAL:
+            if not depth:
+                return "virtual"
+            return "{" + ",".join(f"{f['name']}:{self.shape(f['type'], depth - 1)}" for f in t["fields"]) + "}"
+        return str(kind)
+
+    def virtual_name(self, t: dict) -> str:
+        """`Anon_x_y_<hash>`: field names for readability, a shape hash for stability across builds."""
+        fields = t.get("fields", [])
+        stem = "_".join(identifier(f["name"]).strip("_") or "f" for f in fields[:4])[:40].rstrip("_") or "empty"
+        digest = hashlib.sha1(self.shape(t["index"], 3).encode("utf-8")).hexdigest()[:6]
+        return f"Anon_{stem}_{digest}"
+
     def __init__(self, metadata: dict, overlay: dict | None = None):
         self.types = {t["index"]: t for t in metadata["types"]}
         self.functions = {f["findex"]: f for f in metadata["functions"]}
@@ -82,9 +120,11 @@ class Renderer:
                 continue
             if index in self.instance_pairs:
                 continue
-            parts = ("hl", "virtuals", f"Virtual_{index}") if t["kind"] == VIRTUAL else tuple(
-                identifier(part) for part in t["name"].split("."))
-            parts = (*parts[:-1], global_identifier(t["name"].rsplit(".", 1)[-1])) if t["kind"] != VIRTUAL else parts
+            if t["kind"] == VIRTUAL:
+                parts = ("hl", "virtuals", self.virtual_name(t))
+            else:
+                parts = tuple(identifier(part) for part in t["name"].split("."))
+                parts = (*parts[:-1], global_identifier(t["name"].rsplit(".", 1)[-1]))
             while parts in occupied:
                 parts = (*parts[:-1], f"{parts[-1]}_{index}")
             occupied.add(parts)
@@ -249,7 +289,25 @@ class Renderer:
             tree.body.insert(1, ast.ImportFrom(module=module, names=[ast.alias(name=name, asname=alias)], level=0))
         return "# Generated editor interface; typing overlays apply only here.\n" + ast.unparse(ast.fix_missing_locations(tree)) + "\n"
 
-    def annotation(self, index: int, used: set[int], active: frozenset[int] = frozenset(), *, argument: bool = False, bound_method: bool = False) -> str:
+    def type_name(self, index: int) -> str:
+        """Readable per-module name of a generated class; qualified only when the plain name is taken."""
+        names = self.names
+        if index in names:
+            return names[index]
+        module, name = self.locations[index]
+        # A leading double underscore would be name-mangled inside class bodies.
+        candidate = "_" + name.lstrip("_") if name.startswith("__") else name
+        if candidate in self.taken:
+            lead = "_" if candidate.startswith("_") else ""
+            prefix = "_".join(module.split(".")[1:-1])
+            candidate = lead + (prefix + "_" if prefix else "") + candidate[len(lead):]
+            while candidate in self.taken:
+                candidate += f"_{index}"
+        self.taken.add(candidate)
+        names[index] = candidate
+        return candidate
+
+    def annotation(self, index: int, used: set[int], active: frozenset[int] = frozenset(), *, argument: bool = False, bound_method: bool = False, boxed: bool = False) -> str:
         t = self.types.get(index)
         if t is None or index in active:
             return "Any"
@@ -268,6 +326,13 @@ class Renderer:
             return inner if inner in ("Any", "None") or inner.endswith(" | None") else f"{inner} | None"
         if t.get("name") == "String" and kind == OBJ:
             result = "str"
+        elif kind == 14 and t.get("param", -1) in self.types:
+            inner = self.annotation(t["param"], used, active | {index})
+            if boxed and argument:
+                # `x:Int = 5` compiles to ref<i32>; the runtime boxes plain values for these.
+                result = f"{inner} | HlRef[{inner}]"
+            else:
+                result = f"HlRef[{inner}]"
         elif kind in simple and not (kind == METHOD and bound_method):
             result = simple[kind]
         elif kind in (FUN, METHOD):
@@ -277,7 +342,7 @@ class Renderer:
             result = f"Callable[[{args}], {returns}]"
         elif index in self.locations:
             used.add(index)
-            result = f"_T{index}"
+            result = self.type_name(index)
         else:
             result = "HlPtr"
         # HL bytecode does not carry non-null guarantees for pointer values.
@@ -308,13 +373,14 @@ class Renderer:
         taken = {"self", "cls", "hlmod", owner}
         arguments = []
         parameters = []
+        defaults = set(func.get("default_args", ()))
         for i, arg in enumerate(signature["args"][skip:]):
             name = identifier(names[i] if i < len(names) else f"arg{i}")
             while name in taken:
                 name += "_"
             taken.add(name)
             arguments.append(name)
-            parameters.append(f"{name}: {self.annotation(arg, used, argument=True)}")
+            parameters.append(f"{name}: {self.annotation(arg, used, argument=True, boxed=(i + skip) in defaults)}")
         return ", ".join(parameters), arguments, self.annotation(signature["return"], used)
 
     def method_source(self, t: dict, method: dict, used: set[int], *, constructor: bool = False,
@@ -356,7 +422,7 @@ class Renderer:
         prefix.append(f"        {'return ' if not constructor else ''}{call}")
         return prefix + [""]
 
-    def class_source(self, t: dict, used: set[int], imports: set[str]) -> list[str]:
+    def class_source(self, t: dict, used: set[int], imports: set[int]) -> list[str]:
         index = t["index"]
         module, name = self.locations[index]
         parent = t.get("super", -1)
@@ -371,14 +437,19 @@ class Renderer:
         if parent in self.locations:
             parent_module, parent_name = self.locations[parent]
             if parent_module != module:
-                imports.add(f"from {parent_module} import {parent_name} as _Base{parent}")
-                base = f"_Base{parent}"
+                imports.add(parent)
+                base = self.type_name(parent)
             else:
                 base = parent_name
         else:
             base = "HlVirtual" if t["kind"] == VIRTUAL else "HlObject"
         lines = [f"@hltype({index})", f"class {name}({base}):"]
         doc = self.docs.get(t.get("name"), {}).get("doc")
+        if t["kind"] == VIRTUAL and not doc:
+            members = ", ".join(f"{f['name']}: {self.annotation(f['type'], used, bound_method=True)}" for f in t.get("fields", []))
+            doc = "Anonymous structure { " + members + " }"
+            if len(doc) > 400:
+                doc = doc[:397] + "..."
         if doc:
             lines.append(f"    {doc!r}")
         lines.extend(["    _hl_generated = True", f"    _hl_type_index = {index}"])
@@ -441,7 +512,7 @@ class Renderer:
         if static_index is not None and not standalone:
             static = self.types[static_index]
             used.add(static_index)
-            lines.append(f"    STATIC: ClassVar[_T{static_index}]")
+            lines.append(f"    STATIC: ClassVar[{self.type_name(static_index)}]")
             existing = set(fields) | set(method_names)
             static_methods = self.methods(static)
             for field in self.fields(static):
@@ -460,21 +531,33 @@ class Renderer:
             if index in self.instance_pairs:
                 continue
             used, imports = set(), set()
+            own = [index] + ([self.pairs[index]] if index in self.pairs else [])
+            self.names = {i: self.locations[i][1] for i in own}
+            self.taken = set(RESERVED_NAMES) | set(self.names.values())
+            for i in own:
+                for owned in (self.fields(self.types[i]), self.methods(self.types[i]).values()):
+                    self.taken.update(member_identifier(member["name"]) for member in owned)
             body = []
             if index in self.pairs:
                 body.extend(self.class_source(self.types[self.pairs[index]], used, imports))
             body.extend(self.class_source(self.types[index], used, imports))
+
+            def import_line(dependency: int) -> str:
+                dep_module, dep_name = self.locations[dependency]
+                alias = self.names[dependency]
+                return f"from {dep_module} import {dep_name}" + (f" as {alias}" if alias != dep_name else "")
+
             header = ["# Generated by hlmod, do not edit",
                       "from __future__ import annotations",
                       "from typing import Any, Callable, ClassVar, Never, TYPE_CHECKING",
                       "import hlmod", "from hlmod import HlPtr",
                       "import builtins as _hlmod_builtins",
-                      "from hlobj import HlArray, HlBytes, HlDynObject, HlEnum, HlRef, HlObject, HlVirtual, hltype, hlfunction", *sorted(imports), ""]
-            if used:
+                      "from hlobj import HlArray, HlBytes, HlDynObject, HlEnum, HlRef, HlObject, HlVirtual, hltype, hlfunction",
+                      *sorted(import_line(dependency) for dependency in imports), ""]
+            typing_only = used - imports - set(own)
+            if typing_only:
                 header.append("if TYPE_CHECKING:")
-                for dependency in sorted(used):
-                    dep_module, dep_name = self.locations[dependency]
-                    header.append(f"    from {dep_module} import {dep_name} as _T{dependency}")
+                header.extend(sorted("    " + import_line(dependency) for dependency in typing_only))
                 header.append("")
             files[module.removeprefix("stubs.").replace(".", "/") + ".py"] = "\n".join(header + body) + "\n"
             files[module.removeprefix("stubs.").replace(".", "/") + ".pyi"] = self.editor_source("\n".join(header + body), index)
@@ -536,7 +619,7 @@ def generate(metadata: dict, base_dir: str, source_hash: str) -> None:
         overlay = {}
     renderer = Renderer(metadata, overlay)
     signature = hashlib.sha256((source_hash + metadata["code_hash"] + json.dumps(
-        {"docs": metadata.get("docs", {}), "overlay": overlay}, sort_keys=True, ensure_ascii=True)).encode()).hexdigest()
+        {"docs": metadata.get("docs", {}), "overlay": overlay, "format": STUB_FORMAT}, sort_keys=True, ensure_ascii=True)).encode()).hexdigest()
     manifest_path = root / ".hlmod_generated.json"
     try:
         previous = json.loads(manifest_path.read_text())
