@@ -164,6 +164,20 @@ h_bool hl_module_debug( hl_module *m, int port, h_bool wait );
 void hl_profile_setup( int sample_count );
 void hl_profile_end();
 
+/* Profiler sessions (the Python API). Sessions never overlap and every call reports its outcome. */
+enum {
+	HL_PROFILE_OK = 0,
+	HL_PROFILE_ACTIVE,        /* start: a session is already running */
+	HL_PROFILE_IDLE,          /* stop: no session is running */
+	HL_PROFILE_BUSY,          /* another start/stop is in progress */
+	HL_PROFILE_UNSUPPORTED,   /* this build/platform has no sampling profiler */
+	HL_PROFILE_FAILED,        /* could not set up the sampler */
+	HL_PROFILE_WRITE_FAILED   /* stop: the session ended but the dump file could not be written */
+};
+int hl_profile_start( int sample_count );
+/* Stops the active session and writes its dump to `file` (NULL: hlprofile.dump); *samples receives the count. */
+int hl_profile_stop( const char *file, int *samples );
+
 jit_ctx *hl_jit_alloc();
 void hl_jit_free( jit_ctx *ctx, h_bool can_reset );
 void hl_jit_reset( jit_ctx *ctx, hl_module *m );

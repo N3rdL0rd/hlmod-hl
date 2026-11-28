@@ -221,21 +221,62 @@ PyObject *hlmod_py_profile_start(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "sample_count must be positive");
         return NULL;
     }
+    int status;
     Py_BEGIN_ALLOW_THREADS
-    hl_profile_setup(sample_count);
+    status = hl_profile_start(sample_count);
     Py_END_ALLOW_THREADS
-    Py_RETURN_NONE;
+    switch (status) {
+    case HL_PROFILE_OK:
+        Py_RETURN_NONE;
+    case HL_PROFILE_ACTIVE:
+        PyErr_SetString(PyExc_RuntimeError, "the profiler is already running; call profile_end() first");
+        break;
+    case HL_PROFILE_BUSY:
+        PyErr_SetString(PyExc_RuntimeError, "another profile_start()/profile_end() call is in progress");
+        break;
+    case HL_PROFILE_UNSUPPORTED:
+        PyErr_SetString(PyExc_RuntimeError, "the sampling profiler is not supported by this build");
+        break;
+    default:
+        PyErr_SetString(PyExc_RuntimeError, "could not start the profiler's sampling thread");
+        break;
+    }
+    return NULL;
 }
 
 PyObject *hlmod_py_profile_end(PyObject *self, PyObject *args)
 {
-    const char *path = NULL;
-    if (!PyArg_ParseTuple(args, "|z", &path))
+    PyObject *path = Py_None;
+    PyObject *encoded = NULL;
+    if (!PyArg_ParseTuple(args, "|O", &path))
         return NULL;
+    if (path != Py_None && !PyUnicode_FSConverter(path, &encoded))
+        return NULL;
+    const char *file = encoded ? PyBytes_AS_STRING(encoded) : NULL;
+    int status, samples = 0;
     Py_BEGIN_ALLOW_THREADS
-    hl_profile_end();
+    status = hl_profile_stop(file, &samples);
     Py_END_ALLOW_THREADS
-    Py_RETURN_NONE;
+    switch (status) {
+    case HL_PROFILE_OK:
+        Py_XDECREF(encoded);
+        return PyLong_FromLong(samples);
+    case HL_PROFILE_IDLE:
+        PyErr_SetString(PyExc_RuntimeError, "the profiler is not running; call profile_start() first");
+        break;
+    case HL_PROFILE_BUSY:
+        PyErr_SetString(PyExc_RuntimeError, "another profile_start()/profile_end() call is in progress");
+        break;
+    case HL_PROFILE_WRITE_FAILED:
+        PyErr_Format(PyExc_OSError, "the profiler stopped but could not write '%s'",
+                     file ? file : "hlprofile.dump");
+        break;
+    default:
+        PyErr_SetString(PyExc_RuntimeError, "could not stop the profiler");
+        break;
+    }
+    Py_XDECREF(encoded);
+    return NULL;
 }
 
 PyObject *hlmod_py_findex_for_name(PyObject *self, PyObject *args)

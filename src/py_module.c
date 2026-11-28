@@ -61,7 +61,7 @@ static PyMethodDef HlmodMethods[] = {
     {"native_hook_test_prologue", hlmod_py_native_hook_test_prologue, METH_VARARGS,
         "Testing hook: decodes a raw prologue buffer with the native-hook engine's own instruction decoder."},
     {"profile_start", hlmod_py_profile_start, METH_VARARGS, "Starts the HL sampling profiler at the given samples/sec (default 1000)."},
-    {"profile_end", hlmod_py_profile_end, METH_NOARGS, "Stops the profiler and writes hlprofile.dump."},
+    {"profile_end", hlmod_py_profile_end, METH_VARARGS, "Stops the profiler and writes the dump (default hlprofile.dump); returns the sample count."},
     {"set_uncaught_policy", hlmod_py_set_uncaught_policy, METH_VARARGS,
         "set_uncaught_policy(mode, watchdog_seconds, crash_dir): how a Python error nothing catches is handled ('propagate', 'exit' or 'continue')."},
     {"uncaught_policy", hlmod_py_uncaught_policy, METH_NOARGS, "Returns (mode, watchdog_seconds, crash_dir)."},

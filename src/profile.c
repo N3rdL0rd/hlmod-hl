@@ -40,6 +40,12 @@
 #include <execinfo.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
+#include <errno.h>
+#endif
+
+#ifdef HL_LINUX
+#include <errno.h>
 #endif
 
 #if defined(__GLIBC__)
@@ -85,17 +91,40 @@ typedef struct {
 } profile_reader;
 
 static struct {
-	int sample_count;
+	int sample_count;               // sampling rate of the active session; 0 while idle
 	volatile int profiling_pause;
+	volatile bool setup_pause;      // the pause installed by hl_profile_setup(-1) (not started with --profile)
 	volatile bool stopLoop;
 	volatile bool waitLoop;
+	volatile bool loop_running;     // the sampling thread has started and not yet finished
+	volatile int busy;              // serialises start/stop: sessions never overlap
 	thread_handle *handles;
 	thread_handle *olds;
 	void **tmpMemory;
 	void *stackOut[MAX_STACK_COUNT];
 	profile_data *record;
 	profile_data *first_record;
+#	if defined(HL_LINUX) || defined(HL_MAC)
+	struct sigaction old_action;
+	bool sig_installed;
+#	endif
 } data = {0};
+
+#if defined(_MSC_VER)
+#	define PROF_TRY_LOCK()	(InterlockedCompareExchange((volatile LONG*)&data.busy,1,0) == 0)
+#	define PROF_UNLOCK()	InterlockedExchange((volatile LONG*)&data.busy,0)
+#else
+#	define PROF_TRY_LOCK()	__sync_bool_compare_and_swap(&data.busy,0,1)
+#	define PROF_UNLOCK()	__sync_lock_release(&data.busy)
+#endif
+
+static void prof_sleep_ms( int ms ) {
+#	ifdef HL_WIN
+	Sleep(ms);
+#	else
+	usleep(ms * 1000);
+#	endif
+}
 
 #ifdef HL_LINUX
 static struct
@@ -109,10 +138,13 @@ static struct
 static void sigprof_handler(int sig, siginfo_t *info, void *ucontext)
 {
 	ucontext_t *ctx = ucontext;
+	int saved_errno = errno;
 	shared_context.context = *ctx;
 	sem_post(&shared_context.msg2);
-	sem_wait(&shared_context.msg3);
+	// other signals may interrupt the wait: the sampler is still going to release us
+	while( sem_wait(&shared_context.msg3) != 0 && errno == EINTR ) {}
 	sem_post(&shared_context.msg4);
+	errno = saved_errno;
 }
 #elif defined(HL_MAC)
 static struct
@@ -191,11 +223,14 @@ static bool pause_thread( thread_handle *t, bool b ) {
 	}
 #elif defined(HL_LINUX)
 	if( b ) {
-		tgkill(getpid(), t->tid, SIGPROF);
-		return sem_wait(&shared_context.msg2) == 0;
+		// a thread that vanished (ESRCH) will never answer: do not wait for it
+		if( tgkill(getpid(), t->tid, SIGPROF) != 0 ) return false;
+		while( sem_wait(&shared_context.msg2) != 0 ) if( errno != EINTR ) return false;
+		return true;
 	} else {
 		sem_post(&shared_context.msg3);
-		return sem_wait(&shared_context.msg4) == 0;
+		while( sem_wait(&shared_context.msg4) != 0 ) if( errno != EINTR ) return false;
+		return true;
 	}
 #elif defined(HL_MAC)
 	if( b ) {
@@ -215,10 +250,15 @@ static void record_data( void *ptr, int size ) {
 	profile_data *r = data.record;
 	if( !r || r->currentPos + size > r->dataSize ) {
 		r = malloc(sizeof(profile_data));
+		if( !r ) return;
 		r->currentPos = 0;
 		r->dataSize = 1 << 20;
 		r->data = malloc(r->dataSize);
 		r->next = NULL;
+		if( !r->data ) {
+			free(r);
+			return;
+		}
 		if( data.record )
 			data.record->next = r;
 		else
@@ -241,8 +281,13 @@ static void read_thread_data( thread_handle *t ) {
 	}
 
 #if defined(HL_LINUX) || defined(HL_MAC)
-    int count = hl_module_capture_stack_range(t->inf->stack_top, stack, data.stackOut, MAX_STACK_COUNT);
-    pause_thread(t, false);
+	// the stack pointer must lie inside the thread's registered stack: never read memory we can't vouch for
+	if( (char*)stack >= (char*)t->inf->stack_top || (char*)t->inf->stack_top - (char*)stack > MAX_STACK_SIZE ) {
+		pause_thread(t,false);
+		return;
+	}
+	int count = hl_module_capture_stack_range(t->inf->stack_top, stack, data.stackOut, MAX_STACK_COUNT);
+	pause_thread(t, false);
 #else
 	int size = (int)((unsigned char*)t->inf->stack_top - (unsigned char*)stack);
 	if( size > MAX_STACK_SIZE-32 ) size = MAX_STACK_SIZE-32;
@@ -277,18 +322,22 @@ static void read_thread_data( thread_handle *t ) {
 static void hl_profile_loop( void *_ ) {
 	double wait_time = 1. / data.sample_count;
 	double next = hl_sys_time();
+	hl_threads_info *threads = hl_gc_threads_info();
 	data.tmpMemory = malloc(MAX_STACK_SIZE);
 	while( !data.stopLoop ) {
 		double t = hl_sys_time();
 		if( t < next || data.profiling_pause ) {
 			if( !(t < next) ) next = t;
 			data.waitLoop = false;
+			if( data.profiling_pause ) prof_sleep_ms(1);
 			continue;
 		}
-		hl_threads_info *threads = hl_gc_threads_info();
 		int i;
 		thread_handle *prev = NULL;
 		thread_handle *cur = data.handles;
+		// Threads register and unregister (and are freed) under the GC lock: sample under it too, or a
+		// thread exiting mid-sample leaves us reading freed memory.
+		hl_mutex_acquire(threads->global_lock);
 		for(i=0;i<threads->count;i++) {
 			hl_thread_info *t = threads->threads[i];
 			if( t->flags & HL_THREAD_INVISIBLE ) continue;
@@ -322,18 +371,19 @@ static void hl_profile_loop( void *_ ) {
 					h = malloc(sizeof(thread_handle));
 					memset(h,0,sizeof(thread_handle));
 					h->tid = t->thread_id;
-					h->inf = t;
 					thread_data_init(h);
 					h->next = cur;
 					cur = h;
 					if( prev == NULL ) data.handles = h; else prev->next = h;
 				}
 			}
+			cur->inf = t;
 			if( (t->flags & HL_THREAD_PROFILER_PAUSED) == 0 )
 				read_thread_data(cur);
 			prev = cur;
 			cur = cur->next;
 		}
+		hl_mutex_release(threads->global_lock);
 		if( prev ) prev->next = NULL; else data.handles = NULL;
 		while( cur != NULL ) {
 			thread_handle *n;
@@ -350,41 +400,144 @@ static void hl_profile_loop( void *_ ) {
 	}
 	free(data.tmpMemory);
 	data.tmpMemory = NULL;
-	data.sample_count = 0;
-	data.stopLoop = false;
+	data.loop_running = false; // last: the session owner frees everything else once it sees this
 }
 
 static void profile_event( int code, vbyte *data, int dataLen );
 
-void hl_profile_setup( int sample_count ) {
-#	if defined(HL_THREADS) && (defined(HL_WIN_DESKTOP) || defined(HL_LINUX) || defined (HL_MAC))
-	hl_setup_profiler(profile_event,hl_profile_end);
-	if( data.sample_count ) return;
-	if( sample_count < 0 ) {
-		// was not started with --profile : pause until we get start event
-		data.profiling_pause++;
-		return;
+static void profile_free_records( void ) {
+	profile_data *d = data.first_record;
+	while( d ) {
+		profile_data *n = d->next;
+		free(d->data);
+		free(d);
+		d = n;
 	}
-	data.sample_count = sample_count;
+	data.first_record = NULL;
+	data.record = NULL;
+}
+
+static void profile_reset( void ) {
+	profile_free_records();
+	while( data.handles ) {
+		thread_handle *n = data.handles->next;
+		thread_data_free(data.handles);
+		free(data.handles);
+		data.handles = n;
+	}
+	while( data.olds ) {
+		thread_handle *n = data.olds->next;
+		free(data.olds);
+		data.olds = n;
+	}
+}
+
+#if defined(HL_THREADS) && (defined(HL_WIN_DESKTOP) || defined(HL_LINUX) || defined (HL_MAC))
+#	define PROFILER_SUPPORTED
+#endif
+
+#ifdef PROFILER_SUPPORTED
+
+static void profile_platform_end( void );
+
+static bool profile_platform_begin( void ) {
 #	ifdef HL_LINUX
 	sem_init(&shared_context.msg2, 0, 0);
 	sem_init(&shared_context.msg3, 0, 0);
 	sem_init(&shared_context.msg4, 0, 0);
-	struct sigaction action = {0};
-	action.sa_sigaction = sigprof_handler;
-	action.sa_flags = SA_SIGINFO | SA_RESTART;
-	sigaction(SIGPROF, &action, NULL);
 #	elif defined(HL_MAC)
 	shared_context.context.uc_mcontext = NULL;
 	shared_context.msg2 = dispatch_semaphore_create(0);
 	shared_context.msg3 = dispatch_semaphore_create(0);
 	shared_context.msg4 = dispatch_semaphore_create(0);
+#	endif
+#	if defined(HL_LINUX) || defined(HL_MAC)
 	struct sigaction action = {0};
 	action.sa_sigaction = sigprof_handler;
 	action.sa_flags = SA_SIGINFO | SA_RESTART;
-	sigaction(SIGPROF, &action, NULL);
+	sigemptyset(&action.sa_mask);
+	if( sigaction(SIGPROF, &action, &data.old_action) != 0 ) {
+		profile_platform_end();
+		return false;
+	}
+	data.sig_installed = true;
 #	endif
-	hl_thread_start(hl_profile_loop,NULL,false);
+	return true;
+}
+
+static void profile_platform_end( void ) {
+#	if defined(HL_LINUX) || defined(HL_MAC)
+	// the sampling thread is gone and every signal it sent was answered: nothing is in flight
+	if( data.sig_installed ) {
+		sigaction(SIGPROF, &data.old_action, NULL);
+		data.sig_installed = false;
+	}
+#	endif
+#	ifdef HL_LINUX
+	sem_destroy(&shared_context.msg2);
+	sem_destroy(&shared_context.msg3);
+	sem_destroy(&shared_context.msg4);
+#	elif defined(HL_MAC)
+	dispatch_release(shared_context.msg2);
+	dispatch_release(shared_context.msg3);
+	dispatch_release(shared_context.msg4);
+#	endif
+}
+
+#endif
+
+static int profile_session_start( int sample_count, bool reset_pause ) {
+#	ifndef PROFILER_SUPPORTED
+	return HL_PROFILE_UNSUPPORTED;
+#	else
+	hl_setup_profiler(profile_event,hl_profile_end);
+	if( !PROF_TRY_LOCK() ) return HL_PROFILE_BUSY;
+	if( data.sample_count ) {
+		PROF_UNLOCK();
+		return HL_PROFILE_ACTIVE;
+	}
+	profile_reset();
+	if( reset_pause ) {
+		data.profiling_pause = 0;
+		data.setup_pause = false;
+	}
+	data.stopLoop = false;
+	data.waitLoop = false;
+	data.sample_count = sample_count;
+	if( !profile_platform_begin() ) {
+		data.sample_count = 0;
+		PROF_UNLOCK();
+		return HL_PROFILE_FAILED;
+	}
+	data.loop_running = true;
+	if( hl_thread_start(hl_profile_loop,NULL,false) == NULL ) {
+		data.loop_running = false;
+		profile_platform_end();
+		data.sample_count = 0;
+		PROF_UNLOCK();
+		return HL_PROFILE_FAILED;
+	}
+	PROF_UNLOCK();
+	return HL_PROFILE_OK;
+#	endif
+}
+
+int hl_profile_start( int sample_count ) {
+	return profile_session_start(sample_count,true);
+}
+
+void hl_profile_setup( int sample_count ) {
+#	ifdef PROFILER_SUPPORTED
+	hl_setup_profiler(profile_event,hl_profile_end);
+	if( sample_count < 0 ) {
+		// was not started with --profile : pause until we get start event
+		if( !data.sample_count && !data.setup_pause ) {
+			data.setup_pause = true;
+			data.profiling_pause++;
+		}
+		return;
+	}
+	profile_session_start(sample_count,false);
 #	endif
 }
 
@@ -421,15 +574,21 @@ static int write_names( thread_handle *h, FILE *f ) {
 	return count;
 }
 
-static void profile_dump( vbyte* ptr ) {
-	if( !data.first_record ) return;
-
-	data.profiling_pause++;
+/* Writes the recorded data to `filename`. Returns the number of samples, or -1 if the file could not be written.
+   The sampling thread must not be recording meanwhile (stopped, or paused with its acknowledgement). */
+static int profile_write( const char *filename ) {
+	int bufSize = 1 << 16;
+	char *buf = malloc(bufSize);
+	void **stackOut = malloc(sizeof(void*) * MAX_STACK_COUNT);
+	FILE *f = buf && stackOut ? fopen(filename,"wb") : NULL;
+	if( !f ) {
+		free(buf);
+		free(stackOut);
+		return -1;
+	}
 	printf("Writing profiling data...\n");
 	fflush(stdout);
 
-	char* filename = ptr == NULL ? "hlprofile.dump" : hl_to_utf8((uchar*)ptr);
-	FILE *f = fopen(filename,"wb");
 	int version = HL_VERSION;
 	fwrite("PROF",1,4,f);
 	fwrite(&version,1,4,f);
@@ -449,12 +608,13 @@ static void profile_dump( vbyte* ptr ) {
 		fwrite(&eventId,1,4,f);
 		if( eventId < 0 ) {
 			int count = eventId & 0x3FFFFFFF;
-			read_profile_data(&r,data.stackOut,sizeof(void*)*count);
+			if( count > MAX_STACK_COUNT ) break; // corrupt record: stop rather than overrun
+			read_profile_data(&r,stackOut,sizeof(void*)*count);
 			for(i=0;i<count;i++) {
 				uchar outStr[256];
 				int outSize = 256;
 				int *debug_addr = NULL;
-				hl_module_resolve_symbol_full(data.stackOut[i],outStr,&outSize,&debug_addr);
+				hl_module_resolve_symbol_full(stackOut[i],outStr,&outSize,&debug_addr);
 				if( debug_addr == NULL ) {
 					int bad = -1;
 					fwrite(&bad,1,4,f);
@@ -472,10 +632,10 @@ static void profile_dump( vbyte* ptr ) {
 			int size;
 			read_profile_data(&r,&size, sizeof(int));
 			fwrite(&size,1,4,f);
-			while( size ) {
-				int k = size > MAX_STACK_SIZE ? MAX_STACK_SIZE : size;
-				read_profile_data(&r,data.tmpMemory,k);
-				fwrite(data.tmpMemory,1,k,f);
+			while( size > 0 ) {
+				int k = size > bufSize ? bufSize : size;
+				read_profile_data(&r,buf,k);
+				fwrite(buf,1,k,f);
 				size -= k;
 			}
 		}
@@ -492,10 +652,11 @@ static void profile_dump( vbyte* ptr ) {
 		read_profile_data(&r,&eventId,sizeof(int));
 		if( eventId < 0 ) {
 			int count = eventId & 0x3FFFFFFF;
-			read_profile_data(&r,data.stackOut,sizeof(void*)*count);
+			if( count > MAX_STACK_COUNT ) break;
+			read_profile_data(&r,stackOut,sizeof(void*)*count);
 			for(i=0;i<count;i++) {
 				int *debug_addr = NULL;
-				hl_module_resolve_symbol_full(data.stackOut[i],NULL,NULL,&debug_addr);
+				hl_module_resolve_symbol_full(stackOut[i],NULL,NULL,&debug_addr);
 				if( debug_addr )
 					debug_addr[0] &= 0x7FFFFFFF;
 			}
@@ -511,16 +672,62 @@ static void profile_dump( vbyte* ptr ) {
 	write_names(data.handles,f);
 	write_names(data.olds,f);
 	// done
-	fclose(f);
+	bool failed = ferror(f) != 0;
+	if( fclose(f) != 0 ) failed = true;
+	free(buf);
+	free(stackOut);
+	if( failed ) return -1;
 	printf("%d profile samples saved\n", samples);
-	data.profiling_pause--;
+	return samples;
+}
+
+/* Waits until the sampling thread is between two samples and keeps it there (undone by profiling_pause--). */
+static void pause_loop( void ) {
+	data.profiling_pause++;
+	if( !data.loop_running ) return;
+	// the sampling thread takes the GC lock: a collection waiting for us must not wait on a thread spinning here
+	bool blocking = hl_get_thread() != NULL;
+	if( blocking ) hl_blocking(true);
+	data.waitLoop = true;
+	while( data.waitLoop && data.loop_running ) {}
+	if( blocking ) hl_blocking(false);
+}
+
+static int profile_session_stop( const char *file, int *samples ) {
+	if( !PROF_TRY_LOCK() ) return HL_PROFILE_BUSY;
+	if( !data.sample_count ) {
+		PROF_UNLOCK();
+		return HL_PROFILE_IDLE;
+	}
+	// Stop sampling FIRST and wait until the sampling thread has really exited: dumping while it records
+	// shares the record list and its buffers with a thread that keeps appending to them.
+	bool blocking = hl_get_thread() != NULL;
+	if( blocking ) hl_blocking(true);
+	data.stopLoop = true;
+	while( data.loop_running ) prof_sleep_ms(1);
+	data.stopLoop = false;
+#	ifdef PROFILER_SUPPORTED
+	profile_platform_end();
+#	endif
+	int n = profile_write(file ? file : "hlprofile.dump");
+	profile_reset();
+	data.sample_count = 0;
+	data.profiling_pause = 0;
+	data.setup_pause = false;
+	if( blocking ) hl_blocking(false);
+	PROF_UNLOCK();
+	if( n < 0 ) return HL_PROFILE_WRITE_FAILED;
+	if( samples ) *samples = n;
+	return HL_PROFILE_OK;
+}
+
+int hl_profile_stop( const char *file, int *samples ) {
+	return profile_session_stop(file,samples);
 }
 
 void hl_profile_end() {
-	profile_dump(NULL);
-	if( !data.sample_count ) return;
-	data.stopLoop = true;
-	while( data.stopLoop ) {};
+	// at exit (and from the profiler's exit hook): write whatever an active session recorded
+	profile_session_stop(NULL,NULL);
 }
 
 static void profile_event( int code, vbyte *ptr, int dataLen ) {
@@ -532,28 +739,22 @@ static void profile_event( int code, vbyte *ptr, int dataLen ) {
 		hl_get_thread()->flags &= ~HL_THREAD_PROFILER_PAUSED;
 		break;
 	case -3:
-		data.profiling_pause++;
-		data.waitLoop = true;
-		while( data.waitLoop ) {}
-		profile_data *d = data.first_record;
-		while( d ) {
-			profile_data *n = d->next;
-			free(d->data);
-			free(d);
-			d = n;
-		}
-		data.first_record = NULL;
-		data.record = NULL;
+		pause_loop();
+		profile_free_records();
 		data.profiling_pause--;
 		break;
 	case -4:
 		data.profiling_pause++;
 		break;
 	case -5:
-		data.profiling_pause--;
+		if( data.profiling_pause > 0 ) data.profiling_pause--;
 		break;
 	case -6:
-		profile_dump(ptr);
+		if( data.first_record ) {
+			pause_loop();
+			profile_write(ptr == NULL ? "hlprofile.dump" : hl_to_utf8((uchar*)ptr));
+			data.profiling_pause--;
+		}
 		break;
 	case -7:
 		{
@@ -566,10 +767,8 @@ static void profile_event( int code, vbyte *ptr, int dataLen ) {
 		break;
 	default:
 		if( code < 0 ) return;
-		if( data.profiling_pause || (code != 0 && (hl_get_thread()->flags & HL_THREAD_PROFILER_PAUSED)) ) return;
-		data.profiling_pause++;
-		data.waitLoop = true;
-		while( data.waitLoop ) {}
+		if( !data.sample_count || data.profiling_pause || (code != 0 && (hl_get_thread()->flags & HL_THREAD_PROFILER_PAUSED)) ) return;
+		pause_loop();
 		double time = hl_sys_time();
 		record_data(&time,sizeof(double));
 		record_data(&hl_get_thread()->thread_id,sizeof(int));
