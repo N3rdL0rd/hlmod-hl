@@ -1,0 +1,6 @@
+# LeakSanitizer suppressions (used with --asan-options detect_leaks=1; see tests/sanitize/README.md).
+# Upstream: main() registers the main thread (hl_register_thread) and never frees its hl_thread_info.
+leak:hl_register_thread
+# By design: the native-hook context is referenced only from the JIT-generated landing stub (as an
+# immediate), so LSAN cannot see the pointer; a hook lives for the whole process.
+leak:hlmod_native_hook_ensure_installed
