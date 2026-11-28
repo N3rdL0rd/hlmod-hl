@@ -113,9 +113,11 @@ static struct {
 #if defined(_MSC_VER)
 #	define PROF_TRY_LOCK()	(InterlockedCompareExchange((volatile LONG*)&data.busy,1,0) == 0)
 #	define PROF_UNLOCK()	InterlockedExchange((volatile LONG*)&data.busy,0)
+#	define PROF_BARRIER()	MemoryBarrier()
 #else
 #	define PROF_TRY_LOCK()	__sync_bool_compare_and_swap(&data.busy,0,1)
 #	define PROF_UNLOCK()	__sync_lock_release(&data.busy)
+#	define PROF_BARRIER()	__sync_synchronize()
 #endif
 
 static void prof_sleep_ms( int ms ) {
@@ -405,6 +407,7 @@ static void hl_profile_loop( void *_ ) {
 	}
 	free(data.tmpMemory);
 	data.tmpMemory = NULL;
+	PROF_BARRIER(); // publish every record the loop wrote before the session owner (which reads them) sees the flag drop
 	data.loop_running = false; // last: the session owner frees everything else once it sees this
 }
 
@@ -721,6 +724,7 @@ static int profile_session_stop( const char *file, int *samples ) {
 	if( blocking ) hl_blocking(true);
 	data.stopLoop = true;
 	while( data.loop_running ) prof_sleep_ms(1);
+	PROF_BARRIER(); // pairs with the barrier before loop_running = false: the records below are now ours
 	data.stopLoop = false;
 #	ifdef PROFILER_SUPPORTED
 	profile_platform_end();
