@@ -370,17 +370,20 @@ PyObject *hlmod_invoke(vclosure *closure, PyObject *arguments, int original, int
 {
     hl_type_fun *fun = closure->t->fun;
     int nargs = fun->nargs;
-    /* std/fun.c's dynamic dispatcher has nine machine argument slots. */
+    /* std/fun.c and jit.c marshal dynamic calls in HL_MAX_ARGS-sized arrays. */
     int bound = closure->hasValue && fun->parent != NULL;
-    if (nargs < 0 || nargs + bound > 9) {
-        PyErr_SetString(PyExc_ValueError, "HL dynamic calls support at most nine arguments including a bound receiver.");
+    if (nargs < 0 || nargs + bound > HL_MAX_ARGS) {
+        char function[256], parameter[8];
+        hlmod_describe_parameter(hlmod_function_for_closure(closure, direct), 0, function, sizeof(function), parameter, sizeof(parameter));
+        PyErr_Format(PyExc_ValueError, "%s takes %d arguments%s; HL dynamic calls support at most %d arguments including a bound receiver.",
+                     function, nargs, bound ? " plus a bound receiver" : "", HL_MAX_ARGS);
         return NULL;
     }
     if (PyTuple_GET_SIZE(arguments) != nargs) {
         PyErr_Format(PyExc_TypeError, "Haxe call expected %d arguments, got %zd.", nargs, PyTuple_GET_SIZE(arguments));
         return NULL;
     }
-    vdynamic *values[9] = {0};
+    vdynamic *values[HL_MAX_ARGS] = {0};
     for (int i = 0; i < nargs; i++) {
         if (fun->args[i]->kind == HSTRUCT) {
             PyErr_SetString(PyExc_TypeError, "Struct arguments are unsupported by the HL dynamic dispatcher.");

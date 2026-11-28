@@ -135,7 +135,9 @@ HL_PRIM void hl_setup_callbacks( void *c, void *w ) {
 }
 
 
-#define HL_MAX_ARGS 9
+/* Dynamic calls are marshalled in on-stack arrays of this size. The JIT's
+   callback_c2hl / jit_wrapper_call (jit.c) must accept at least as many. */
+#define HL_MAX_ARGS 64
 
 HL_PRIM vdynamic* hl_call_method( vdynamic *c, varray *args ) {
 	vclosure *cl = (vclosure*)c;
@@ -148,7 +150,7 @@ HL_PRIM vdynamic* hl_call_method( vdynamic *c, varray *args ) {
 	vdynamic out;
 	int i;
 	if( args->size > HL_MAX_ARGS )
-		hl_error("Too many arguments");
+		hl_error("Too many arguments (%d, the limit is %d)",args->size,HL_MAX_ARGS);
 	if( cl->hasValue ) {
 		if( cl->hasValue == 2 ) {
 			cl = ((vclosure_wrapper*)cl)->wrappedFun;
@@ -228,7 +230,7 @@ HL_PRIM vdynamic *hl_dyn_call( vclosure *c, vdynamic **args, int nargs ) {
 	} tmp;
 	vclosure ctmp;
 	int i = 0;
-	if( nargs > HL_MAX_ARGS ) hl_error("Too many arguments");
+	if( nargs > HL_MAX_ARGS ) hl_error("Too many arguments (%d, the limit is %d)",nargs,HL_MAX_ARGS);
 	tmp.a.t = &hlt_array;
 	tmp.a.at = &hlt_dyn;
 	tmp.a.size = nargs;
@@ -240,6 +242,7 @@ HL_PRIM vdynamic *hl_dyn_call( vclosure *c, vdynamic **args, int nargs ) {
 		tmp.a.size++;
 		for(i=0;i<nargs;i++)
 			tmp.args[i+1] = args[i];
+		if( tmp.a.size > HL_MAX_ARGS ) hl_error("Too many arguments (%d including the bound receiver, the limit is %d)",tmp.a.size,HL_MAX_ARGS);
 		c = &ctmp;
 	} else {
 		for(i=0;i<nargs;i++)

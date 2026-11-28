@@ -2314,7 +2314,7 @@ static void jit_nops( jit_ctx *ctx ) {
 		op32(ctx, NOP, UNUSED, UNUSED);
 }
 
-#define MAX_ARGS 16
+#define MAX_ARGS 64
 
 static void *call_jit_c2hl = NULL;
 static void *call_jit_hl2c = NULL;
@@ -2324,10 +2324,11 @@ static void *callback_c2hl( void **f, hl_type *t, void **args, vdynamic *ret ) {
 		prepare stack and regs according to prepare_call_args, but by reading runtime type information
 		from the function type. The stack and regs will be setup by the trampoline function.
 	*/
-	unsigned char stack[MAX_ARGS * 8];
+	/* stack arguments (at most 8 bytes each), then the register image */
+	_Alignas(16) unsigned char stack[MAX_ARGS * 8 + CALL_NREGS * 2 * HL_WSIZE + 16];
 	call_regs cregs = {0};
 	if( t->fun->nargs > MAX_ARGS )
-		hl_error("Too many arguments for dynamic call");
+		hl_error("Too many arguments for dynamic call (%d, the limit is %d)",t->fun->nargs,MAX_ARGS);
 	int i, size = 0, pad = 0, pos = 0;
 	for(i=0;i<t->fun->nargs;i++) {
 		hl_type *at = t->fun->args[i];
@@ -2500,7 +2501,7 @@ static vdynamic *jit_wrapper_call( vclosure_wrapper *c, char *stack_args, void *
 	int nargs = c->cl.t->fun->nargs;
 	call_regs cregs = {0};
 	if( nargs > MAX_ARGS )
-		hl_error("Too many arguments for wrapped call");
+		hl_error("Too many arguments for wrapped call (%d, the limit is %d)",nargs,MAX_ARGS);
 	cregs.nextCpu++; // skip fptr in HL64 - was passed as arg0
 	for(i=0;i<nargs;i++) {
 		hl_type *t = c->cl.t->fun->args[i];
@@ -3816,13 +3817,14 @@ int hl_jit_function( jit_ctx *ctx, hl_module *m, hl_function *f ) {
 				op32(ctx,MOV,tmp,pmem(&p,r->id,HL_WSIZE*2));
 				op32(ctx,TEST,tmp,tmp);
 				scratch(tmp);
-				XJump_small(JNotZero,jhasvalue);
+				// the argument setup can exceed the 127 bytes a short jump spans
+				XJump(JNotZero,jhasvalue);
 				save_regs(ctx);
 				size = prepare_call_args(ctx,o->p3,o->extra,ctx->vregs,0);
 				preg *rr = r;
 				if( rr->holds != ra ) rr = alloc_cpu(ctx, ra, true);
 				op_call(ctx, pmem(&p,rr->id,HL_WSIZE), size);
-				XJump_small(JAlways,jend);
+				XJump(JAlways,jend);
 				patch_jump(ctx,jhasvalue);
 				restore_regs(ctx);
 #				ifdef HL_64
@@ -4152,7 +4154,7 @@ int hl_jit_function( jit_ctx *ctx, hl_module *m, hl_function *f ) {
 					} else
 						store(ctx, dst, PEAX, false);
 
-					XJump_small(JAlways,jend);
+					XJump(JAlways,jend);
 					patch_jump(ctx,jhasfield);
 					restore_regs(ctx);
 
