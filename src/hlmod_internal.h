@@ -51,5 +51,9 @@ PyObject *hlmod_invoke(vclosure *closure, PyObject *arguments, int original, int
 /* Cross-file helpers defined in hlmod_cast.c. */
 HlPtr *hlmod_extract_pointer(PyObject *obj);
 void *hlmod_require_pointer(HlPtr *pointer, hl_type_kind kind);
+/* Box a plain Python bool/int/float for a by-reference parameter of a
+   primitive type (the compiler's encoding of `x:Int = 5` defaults). Returns
+   the argument slot, or NULL with TypeError/OverflowError set. */
+void *hlmod_cast_default_box(PyObject *obj, hl_type *ref_type);
 
 #endif // HLMOD_INTERNAL_H

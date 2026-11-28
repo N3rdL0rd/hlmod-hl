@@ -219,6 +219,110 @@ static PyObject *HlHook_get_findex(HlHook *self, void *closure)
     return PyLong_FromLong(self->findex);
 }
 
+/* The compiler passes a primitive parameter with a default value (`x:Int = 5`)
+   as `ref<T>`: null means "use the default", otherwise the callee reads `*ref`
+   once in its prologue (`JNotNull r; ...; Unref v, r`) and then reuses the
+   register. The HL type is identical to a genuine `hl.Ref<T>` parameter, so the
+   bytecode decides: the register must be null-tested and then dereferenced
+   before it is written through, forwarded, stored or returned. */
+static bool hlmod_is_default_box(hl_function *f, int reg)
+{
+    bool tested = false;
+    for (int i = 0; i < f->nops; i++) {
+        hl_opcode *o = &f->ops[i];
+        switch (o->op) {
+        case OJNotNull: case OJNull: if (o->p1 == reg) tested = true; break;
+        case OUnref: if (o->p2 == reg) return tested; break;
+        case OSetref: if (o->p1 == reg) return false; break;
+        case OMov: if (o->p2 == reg) return false; break;
+        case ORet: if (o->p1 == reg) return false; break;
+        case OCall1: if (o->p3 == reg) return false; break;
+        case OCall2: if (o->p3 == reg || (int)(int_val)o->extra == reg) return false; break;
+        case OCall3: if (o->p3 == reg || o->extra[0] == reg || o->extra[1] == reg) return false; break;
+        case OCall4: if (o->p3 == reg || o->extra[0] == reg || o->extra[1] == reg || o->extra[2] == reg) return false; break;
+        case OCallN: case OCallMethod: case OCallThis: case OCallClosure:
+            for (int a = 0; a < o->p3; a++) if (o->extra[a] == reg) return false;
+            break;
+        default: break;
+        }
+    }
+    return false;
+}
+
+static hl_function *hlmod_function_for_closure(vclosure *closure, int direct)
+{
+    if (!g_code || !g_module) return NULL;
+    int findex = direct;
+    if (findex < 0 && closure->fun) {
+        int total = g_code->nfunctions + g_code->nnatives;
+        for (int i = 0; i < total; i++) if (g_module->functions_ptrs[i] == closure->fun) { findex = i; break; }
+    }
+    if (findex < 0 || findex >= g_code->nfunctions + g_code->nnatives) return NULL;
+    int slot = g_module->functions_indexes[findex];
+    return slot >= 0 && slot < g_code->nfunctions ? &g_code->functions[slot] : NULL;
+}
+
+static void hlmod_describe_parameter(hl_function *f, int reg, char *function, size_t function_size,
+                                     char *parameter, size_t parameter_size)
+{
+    snprintf(function, function_size, "<native function>");
+    parameter[0] = 0;
+    if (!f) return;
+    if (fun_obj(f) && fun_field_name(f))
+        snprintf(function, function_size, "%s.%s", hl_to_utf8(fun_obj(f)->name), hl_to_utf8(fun_field_name(f)));
+    int named = 0;
+    for (int i = 0; i < f->nassigns; i++) if (f->assigns[i].op_index == 0) named++;
+    int wanted = reg - (f->type->fun->nargs - named), seen = 0;
+    if (wanted < 0) return;
+    for (int i = 0; i < f->nassigns; i++) {
+        if (f->assigns[i].op_index != 0 || seen++ != wanted) continue;
+        snprintf(parameter, parameter_size, " (%s)", g_code->strings[f->assigns[i].str_index]);
+        return;
+    }
+}
+
+/* Cast one argument; plain bool/int/float for an optional `ref<T>` parameter are boxed here. */
+static void *hlmod_cast_argument(vclosure *closure, int direct, int position, int bound, PyObject *item)
+{
+    hl_type *type = closure->t->fun->args[position];
+    if (type->kind != HREF || item == Py_None) return hlmod_cast_to_hl(item, type);
+    HlPtr *native = hlmod_extract_pointer(item);
+    if (native) {
+        Py_DECREF(native);
+        return hlmod_cast_to_hl(item, type);
+    }
+    if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return NULL;
+    PyErr_Clear();
+    hl_function *f = hlmod_function_for_closure(closure, direct);
+    int reg = position + bound;
+    const char *why = NULL;
+    char reason[200];
+    if (!type->tparam) why = "the reference has no element type";
+    else if (!f) why = "this call target has no bytecode to prove the parameter is an optional default";
+    else if (!hlmod_is_default_box(f, reg))
+        why = "it is a by-reference parameter, so pass an HlRef (plain values are boxed only for parameters declared with a default value)";
+    else {
+        void *slot = hlmod_cast_default_box(item, type);
+        if (slot) return slot;
+        if (!PyErr_ExceptionMatches(PyExc_TypeError)) return NULL;
+        PyObject *kind, *value, *trace;
+        PyErr_Fetch(&kind, &value, &trace);
+        PyObject *detail = value ? PyObject_Str(value) : NULL;
+        snprintf(reason, sizeof(reason), "%s", detail && PyUnicode_AsUTF8(detail) ? PyUnicode_AsUTF8(detail) : "invalid value");
+        Py_XDECREF(detail); Py_XDECREF(kind); Py_XDECREF(value); Py_XDECREF(trace);
+        PyErr_Clear();
+        why = reason;
+    }
+    char function[256], parameter[160];
+    hlmod_describe_parameter(f, reg, function, sizeof(function), parameter, sizeof(parameter));
+    if (why == reason)
+        PyErr_Format(PyExc_TypeError, "%s parameter %d%s %s", function, position, parameter, reason);
+    else
+        PyErr_Format(PyExc_TypeError, "%s parameter %d%s of type ref<%s> cannot take a plain %s: %s", function, position,
+                     parameter, type->tparam ? kind2str(type->tparam->kind) : "?", Py_TYPE(item)->tp_name, why);
+    return NULL;
+}
+
 PyObject *hlmod_invoke(vclosure *closure, PyObject *arguments, int original, int direct)
 {
     hl_type_fun *fun = closure->t->fun;
@@ -239,7 +343,7 @@ PyObject *hlmod_invoke(vclosure *closure, PyObject *arguments, int original, int
             PyErr_SetString(PyExc_TypeError, "Struct arguments are unsupported by the HL dynamic dispatcher.");
             return NULL;
         }
-        void *slot = hlmod_cast_to_hl(PyTuple_GET_ITEM(arguments, i), fun->args[i]);
+        void *slot = hlmod_cast_argument(closure, direct, i, bound, PyTuple_GET_ITEM(arguments, i));
         if (!slot) return NULL;
         values[i] = hl_make_dyn(slot, fun->args[i]);
     }

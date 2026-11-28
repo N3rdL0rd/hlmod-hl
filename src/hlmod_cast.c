@@ -326,6 +326,25 @@ void *hlmod_cast_to_hl(PyObject *obj, hl_type *type)
     return slot;
 }
 
+void *hlmod_cast_default_box(PyObject *obj, hl_type *ref_type)
+{
+    hl_type *element = ref_type->tparam;
+    bool ok = false;
+    const char *wanted = "";
+    switch (element->kind) {
+    case HBOOL: ok = PyBool_Check(obj); wanted = "a bool"; break;
+    case HI32: case HI64: case HUI16: case HUI8: ok = PyLong_Check(obj) && !PyBool_Check(obj); wanted = "an int"; break;
+    case HF32: case HF64: ok = (PyFloat_Check(obj) || PyLong_Check(obj)) && !PyBool_Check(obj); wanted = "a float or int"; break;
+    default: break;
+    }
+    if (!ok) {
+        PyErr_Format(PyExc_TypeError, "expects %s for ref<%s>, not %s", wanted, kind2str(element->kind), Py_TYPE(obj)->tp_name);
+        return NULL;
+    }
+    void *value = hlmod_cast_to_hl(obj, element);
+    return value ? hlmod_pointer_slot(value) : NULL;
+}
+
 static varray *hlmod_array(HlPtr *pointer)
 {
     varray *array = hlmod_require_pointer(pointer, HARRAY);
