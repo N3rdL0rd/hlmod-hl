@@ -30,11 +30,18 @@
 #include <time.h>
 
 #ifdef HL_WIN
+#	undef _GUID /* hl.h type-signature macro vs windows.h GUID */
 #	include <windows.h>
 #	include <io.h>
 #	include <fcntl.h>
 #	include <sys/stat.h>
-#	define HLMOD_OPEN(path) _open(path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE)
+/* `path` is UTF-8 (it comes from Python); the ANSI _open() would fail for a non-ASCII user name. */
+static int hlmod_open_utf8(const char *path) {
+    wchar_t wide[1300];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, (int)(sizeof wide / sizeof wide[0])) == 0) return -1;
+    return _wopen(wide, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+}
+#	define HLMOD_OPEN(path) hlmod_open_utf8(path)
 #	define HLMOD_WRITE _write
 #	define HLMOD_CLOSE _close
 #else
