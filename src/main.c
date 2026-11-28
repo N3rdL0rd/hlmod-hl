@@ -194,6 +194,7 @@ int main(int argc, pchar *argv[]) {
 	hl_global_init();
 	hl_sys_init((void**)argv,argc,file);
 	hl_register_thread(&ctx);
+	hlmod_uncaught_init();
 	ctx.file = file;
 	const char* mods_directory = getenv("HLMOD_MODS_DIR");
 	if (mods_directory == NULL) mods_directory = "./mods";
@@ -261,6 +262,12 @@ int main(int argc, pchar *argv[]) {
     if (framework == NULL) {
         PyErr_Print();
         goto shutdown;
+    }
+
+    {
+        PyObject *configured = PyObject_CallMethod(framework, "configure_uncaught", NULL);
+        if (configured == NULL) PyErr_Print();
+        Py_XDECREF(configured);
     }
 
     PyObject* load_order_list = NULL;

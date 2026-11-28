@@ -32,7 +32,23 @@ PyObject *hlmod_py_unregister_hook(PyObject *self, PyObject *args);
 PyObject *hlmod_py_register_hook(PyObject *self, PyObject *args);
 /* Take/format Python error under GIL; throw only after cleanup and GIL release. */
 char *hlmod_python_take_error(void);
-void hlmod_python_throw_error(char *error);
+/* Takes ownership of `error`. Applies the on_uncaught_error policy
+   (hlmod_uncaught.c): throws an HL exception and does not return, except under
+   `continue` for an error nothing would receive, where it returns true and the
+   caller must produce a default result instead. */
+bool hlmod_python_throw_error(char *error);
+
+/* Marks a Python->Haxe call made through hl_dyn_call_safe so a throw that lands
+   on its trap is recognised as received by Python. Enter before the call, leave after. */
+typedef struct HlCallFrame {
+    hl_trap_ctx *outer;
+    struct HlCallFrame *previous;
+} HlCallFrame;
+void hlmod_call_frame_enter(HlCallFrame *frame);
+void hlmod_call_frame_leave(HlCallFrame *frame);
+/* Number of times this thread entered an original function through a hook. */
+extern THREAD_LOCAL unsigned g_original_calls;
+void hlmod_uncaught_init(void);
 
 PyObject *hlmod_python_proxy(void *ptr);
 PyObject *hlmod_python_type(hl_type *type);

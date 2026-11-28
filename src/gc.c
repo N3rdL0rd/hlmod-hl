@@ -338,6 +338,7 @@ HL_API void hl_unregister_thread() {
 	hl_thread_info *t = hl_get_thread();
 	if( !t )
 		hl_fatal("Thread not registered");
+	hl_notify_thread_exit();
 	hl_remove_root(&t->exc_value);
 	hl_remove_root(&t->exc_handler);
 	gc_global_lock(true);

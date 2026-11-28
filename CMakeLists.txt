@@ -244,6 +244,7 @@ if (WITH_VM)
         src/hlmod_api.c
         src/hlmod_codegen.c
         src/hlmod_crash.c
+        src/hlmod_uncaught.c
         src/cJSON.c
         src/sha256.c
         ${HLMOD_EMBEDDED_HEADER}

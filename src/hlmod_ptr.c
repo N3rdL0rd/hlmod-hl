@@ -394,6 +394,7 @@ PyObject *hlmod_invoke(vclosure *closure, PyObject *arguments, int original, int
         values[i] = hl_make_dyn(slot, fun->args[i]);
     }
     if (original >= 0 && push_passthrough(original) < 0) return NULL;
+    if (original >= 0) g_original_calls++;
     int saved_bypass = hlmod_python_bypass;
     if (direct >= 0) hlmod_python_bypass = direct;
     int64_t saved_int = g_return_value_int;
@@ -403,8 +404,11 @@ PyObject *hlmod_invoke(vclosure *closure, PyObject *arguments, int original, int
        code runs, including workers that call back into Python before joining. */
     for (int i = 0; i < nargs; i++) hl_add_root(&values[i]);
     hl_add_root(&closure);
+    HlCallFrame frame;
+    hlmod_call_frame_enter(&frame);
     PyThreadState *python_state = PyEval_SaveThread();
     vdynamic *result = hl_dyn_call_safe(closure, nargs ? values : NULL, nargs, &exception);
+    hlmod_call_frame_leave(&frame);
     hl_add_root(&result);
     /* Waiting for the GIL is a GC-safe blocking region, not HL execution. */
     hl_blocking(true);

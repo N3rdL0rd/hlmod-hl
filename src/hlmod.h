@@ -124,6 +124,9 @@ extern hl_code *g_code;
 extern char g_code_sha256[65];
 
 void hlmod_register_hook(int findex, PyObject* callback);
+PyObject *hlmod_py_set_uncaught_policy(PyObject *self, PyObject *args);
+PyObject *hlmod_py_uncaught_policy(PyObject *self, PyObject *Py_UNUSED(ignored));
+PyObject *hlmod_py_set_uncaught_context(PyObject *self, PyObject *args);
 const char *kind2str(hl_type_kind kind);
 
 #endif // HLMOD_H

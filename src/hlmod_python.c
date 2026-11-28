@@ -927,13 +927,6 @@ char *hlmod_python_take_error(void) {
     return error ? error : strdup("Python callback failed without an exception");
 }
 
-void hlmod_python_throw_error(char *error) {
-    if(!error) hl_error("Python callback failed (unable to format exception)");
-    vdynamic *exception = hl_alloc_strbytes(USTR("Python callback: %s"), hl_to_utf16(error));
-    free(error);
-    hl_throw(exception);
-}
-
 /* No Python references, GIL, or HL blocking scope may cross an HL longjmp. */
 void hlmod_python_invoke(void *context, void **slots, vdynamic *result) {
     NativeCall *call = context;
@@ -983,7 +976,12 @@ void hlmod_python_invoke(void *context, void **slots, vdynamic *result) {
     hl_blocking(true);
     PyGILState_Release(gil);
     hl_blocking(false);
-    if(failed) hlmod_python_throw_error(error);
+    if(failed && hlmod_python_throw_error(error)) {
+        /* on_uncaught_error=continue: the overridden method or callback yields
+           the default for its return type (void, 0, false or null). */
+        memset(result, 0, sizeof(*result));
+        result->t = signature->fun->ret;
+    }
 }
 
 int hlmod_python_dispatch(int findex, int nargs, void **args) {

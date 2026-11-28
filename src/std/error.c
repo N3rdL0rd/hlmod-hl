@@ -73,8 +73,23 @@ HL_PRIM void hl_setup_exception( void *resolve_symbol, void *capture_stack ) {
 	capture_stack_func = capture_stack;
 }
 
+static void (*uncaught_hook)( vdynamic * ) = NULL;
+static void (*handler_set_hook)( void ) = NULL;
+static void (*thread_exit_hook)( void ) = NULL;
+
+HL_API void hl_set_uncaught_hooks( void (*uncaught)(vdynamic *), void (*handler_set)(void), void (*thread_exit)(void) ) {
+	uncaught_hook = uncaught;
+	handler_set_hook = handler_set;
+	thread_exit_hook = thread_exit;
+}
+
+HL_API void hl_notify_thread_exit( void ) {
+	if( thread_exit_hook ) thread_exit_hook();
+}
+
 HL_PRIM void hl_set_error_handler( vclosure *d ) {
 	hl_thread_info *t = hl_get_thread();
+	if( d && handler_set_hook ) handler_set_hook();
 	t->trap_uncaught = t->trap_current;
 	t->exc_handler = d;
 }
@@ -131,6 +146,7 @@ HL_PRIM void hl_throw( vdynamic *v ) {
 	}
 	if( trap == t->trap_uncaught ) t->trap_uncaught = NULL;
 	t->flags &= ~HL_EXC_RETHROW;
+	if( call_handler && uncaught_hook ) uncaught_hook(v);
 	if( t->exc_handler && call_handler ) hl_dyn_call_safe(t->exc_handler,&v,1,&call_handler);
 	if( throw_jump == NULL ) throw_jump = longjmp;
 	throw_jump(trap->buf,1);

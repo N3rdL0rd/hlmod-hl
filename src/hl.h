@@ -751,6 +751,14 @@ HL_API void hl_thread_yield(void);
 HL_API void hl_register_thread( void *stack_top );
 HL_API void hl_unregister_thread( void );
 
+/* hlmod: observe the uncaught-exception path. `uncaught` runs inside hl_throw
+   right before the thread's error handler (or the thread's top-level trap)
+   would receive an exception that no Haxe `catch` has intercepted; `handler_set`
+   runs when a non-null error handler is installed (the main loop is running
+   again); `thread_exit` runs as a registered thread unregisters. Any may be NULL. */
+HL_API void hl_set_uncaught_hooks( void (*uncaught)(vdynamic *), void (*handler_set)(void), void (*thread_exit)(void) );
+HL_API void hl_notify_thread_exit( void );
+
 HL_API hl_mutex *hl_mutex_alloc( bool gc_thread );
 HL_API void hl_mutex_acquire( hl_mutex *l );
 HL_API bool hl_mutex_try_acquire( hl_mutex *l );

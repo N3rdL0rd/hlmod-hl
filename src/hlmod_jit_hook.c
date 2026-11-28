@@ -36,6 +36,7 @@ int jit_dispatch_hook(int findex, int nargs, void **args)
     void *result_pointer = NULL;
     bool pointer_rooted = false;
     int handled = 0;
+    unsigned original_calls = g_original_calls;
     bool failed = false;
     char *error = NULL;
     PyObject *arguments = NULL, *result = NULL;
@@ -106,6 +107,15 @@ done:
     PyGILState_Release(gstate);
     hl_blocking(false);
     if (pointer_rooted) hl_remove_root(&result_pointer);
-    if (failed) hlmod_python_throw_error(error);
+    if (failed && hlmod_python_throw_error(error)) {
+        /* on_uncaught_error=continue. A hook that never reached the original
+           leaves the call to the original; one that already ran it (or a later
+           link of the chain did) cannot be retried, so the call returns the
+           default for its type instead. */
+        handled = g_original_calls != original_calls;
+        g_return_value_int = 0;
+        g_return_value_double = 0;
+        if (!handled) { g_return_value_int = saved_int; g_return_value_double = saved_double; }
+    }
     return handled;
 }
