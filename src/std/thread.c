@@ -855,11 +855,12 @@ typedef struct {
 
 #ifdef HL_THREADS
 static void gc_thread_entry( thread_start *_s ) {
-	hl_register_thread(_s);
-	hl_lock_release(_s->wait);
-	void (*callb)(void*) = _s->callb;
-	void *param = _s->param;
-	callb(param);
+	// The thread's stack top must be an address ON its stack (as upstream HashLink does): registering the
+	// GC-heap pointer `_s` made the GC skip every worker thread's stack and the profiler skip the thread.
+	thread_start s = *_s;
+	hl_register_thread(&s);
+	hl_lock_release(s.wait);
+	s.callb(s.param);
 	hl_unregister_thread();
 }
 #endif
