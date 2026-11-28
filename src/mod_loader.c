@@ -1,6 +1,7 @@
 #include "mod_loader.h"
 #include <string.h>
 
+#include <hlmod.h>
 #include <hlmod_embedded.h>
 #include <stdio.h>
 
@@ -8,12 +9,13 @@
  * @brief Calls a Python function from a script string to determine the mod load order.
  *
  * @param mods_dir The directory where the .py mod files are located.
- * @param load_order_list A pointer to a PyObject* that will receive the list of mods to load.
- * @return 1 on success (and load_order_list is populated), 0 on failure.
- * The caller is responsible for DECREF'ing the returned list.
+ * @param resolution A pointer to a PyObject* that will receive the resolver's result dict
+ * (`order`, `skipped`, `report`, ...).
+ * @return 1 on success (and resolution is populated), 0 on failure; a failure message
+ * has been printed. The caller is responsible for DECREF'ing the returned dict.
  */
-int get_mod_load_order(const char *mods_dir, PyObject **load_order_list) {
-    *load_order_list = NULL;
+int get_mod_load_order(const char *mods_dir, PyObject **resolution) {
+    *resolution = NULL;
     PyObject *module = PyImport_AddModule("_hlmod_mod_sorter");
     if (module == NULL) goto error;
     PyObject *compiled = Py_CompileString(hlmod_mod_sorter_source, "<hlmod>/mod_sorter.py", Py_file_input);
@@ -23,7 +25,7 @@ int get_mod_load_order(const char *mods_dir, PyObject **load_order_list) {
     Py_DECREF(compiled);
     if (result == NULL) goto error;
     Py_DECREF(result);
-    result = PyObject_CallMethod(module, "resolve_mod_order", "s", mods_dir);
+    result = PyObject_CallMethod(module, "resolve_mod_order", "ss", mods_dir, HLMOD_VERSION);
     if (result == NULL) goto error;
     if (!PyDict_Check(result)) {
         Py_DECREF(result);
@@ -31,17 +33,21 @@ int get_mod_load_order(const char *mods_dir, PyObject **load_order_list) {
         goto error;
     }
     PyObject *status = PyDict_GetItemString(result, "status");
+    PyObject *order = PyDict_GetItemString(result, "order");
     if (status != NULL && PyUnicode_Check(status) && PyUnicode_CompareWithASCIIString(status, "ok") == 0) {
-        PyObject *order = PyDict_GetItemString(result, "order");
         if (order != NULL && PyList_Check(order)) {
-            *load_order_list = Py_NewRef(order);
-            Py_DECREF(result);
+            *resolution = result;
             return 1;
         }
         PyErr_SetString(PyExc_TypeError, "Mod resolver did not return a load-order list");
     } else {
+        /* A framework mod cannot load: print the resolver's own report, no traceback. */
         PyObject *message = PyDict_GetItemString(result, "message");
-        PyErr_SetObject(PyExc_RuntimeError, message != NULL ? message : Py_None);
+        const char *text = message != NULL && PyUnicode_Check(message) ? PyUnicode_AsUTF8(message) : NULL;
+        fprintf(stderr, "[hlmod] Failed to resolve mod load order:\n%s\n", text != NULL ? text : "(no message)");
+        PyErr_Clear();
+        Py_DECREF(result);
+        return 0;
     }
     Py_DECREF(result);
 error:
@@ -65,7 +71,14 @@ bool load_mod(PyObject *framework, PyObject *info) {
     const char *module_name = PyUnicode_AsUTF8(name);
     if (module_name == NULL) { PyErr_Print(); return false; }
     printf("    -> Loading `%s`\n", module_name);
-    PyObject *mod = PyObject_CallMethod(framework, "load_mod", "OOO", id, name, dependencies);
+    PyObject *version = PyDict_GetItemString(info, "version");
+    PyObject *requirements = PyDict_GetItemString(info, "requirements");
+    PyObject *resolved = PyDict_GetItemString(info, "resolved");
+    if (version == NULL) version = Py_None;
+    if (requirements == NULL) requirements = Py_None;
+    if (resolved == NULL) resolved = Py_None;
+    PyObject *mod = PyObject_CallMethod(framework, "load_mod", "OOOOOO", id, name, dependencies, version,
+                                        requirements, resolved);
     if (mod == NULL) {
         fprintf(stderr, "[hlmod] Failed to load mod '%s' - aborting startup:\n", module_name);
         PyErr_Print();

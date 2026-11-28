@@ -270,20 +270,33 @@ int main(int argc, pchar *argv[]) {
         Py_XDECREF(configured);
     }
 
-    PyObject* load_order_list = NULL;
-    if (get_mod_load_order(mods_directory, &load_order_list)) {
+    PyObject* resolution = NULL;
+    if (get_mod_load_order(mods_directory, &resolution)) {
+        PyObject* load_order_list = PyDict_GetItemString(resolution, "order");
         Py_ssize_t mod_count = PyList_Size(load_order_list);
         printf("[hlmod] Found %zd mods.\n", mod_count);
+
+        PyObject* report = PyDict_GetItemString(resolution, "report");
+        if (report != NULL && PyUnicode_Check(report) && PyUnicode_GetLength(report) > 0) {
+            fflush(stdout);
+            fprintf(stderr, "[hlmod] %s\n", PyUnicode_AsUTF8(report));
+        }
+        PyObject* skipped = PyDict_GetItemString(resolution, "skipped");
+        if (skipped != NULL) {
+            PyObject* recorded = PyObject_CallMethod(framework, "record_skipped_mods", "O", skipped);
+            if (recorded == NULL) PyErr_Print();
+            Py_XDECREF(recorded);
+        }
 
         printf("[hlmod] Loading mods:\n");
         for (Py_ssize_t i = 0; i < mod_count; i++) {
             PyObject* mod_info_dict = PyList_GetItem(load_order_list, i);
             if (!load_mod(framework, mod_info_dict)) {
-                Py_DECREF(load_order_list);
+                Py_DECREF(resolution);
                 goto shutdown;
             }
         }
-        Py_DECREF(load_order_list);
+        Py_DECREF(resolution);
     } else {
         fprintf(stderr, "[hlmod] Could not resolve mod load order. Halting.\n");
         goto shutdown;

@@ -5,13 +5,16 @@
 #include <stdbool.h>
 
 /* Runs the embedded mod resolver script against `mods_dir`, populating
- * `*load_order_list` with a dependency-ordered list of mod info dicts on
- * success. Returns 1 on success, 0 on failure (with a Python exception
- * already printed). The caller owns the returned list reference. */
-int get_mod_load_order(const char *mods_dir, PyObject **load_order_list);
+ * `*resolution` with the resolver's result dict on success: `order` (a
+ * dependency-ordered list of mod info dicts), `skipped` (mods whose
+ * requirements are unmet, with reasons) and `report` (a printable banner).
+ * Returns 1 on success, 0 on failure (a message has already been printed;
+ * failure means the framework mod `modcore` cannot load). The caller owns the
+ * returned reference. */
+int get_mod_load_order(const char *mods_dir, PyObject **resolution);
 
 /* Loads and initializes one Python mod, described by a `{"id", "name",
- * "dependencies"}` dict from `get_mod_load_order`, within its ownership
+ * "dependencies", "version", "requirements", "resolved"}` dict from `get_mod_load_order`, within its ownership
  * scope in `framework` (the imported `modcore` module). */
 bool load_mod(PyObject *framework, PyObject *info);
 
