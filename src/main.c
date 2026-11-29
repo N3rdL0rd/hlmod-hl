@@ -105,6 +105,12 @@ int main(int argc, pchar *argv[]) {
 	extern int hl_sys_set_flags(int flags);
 	hl_sys_set_flags(1 /* PR_WIN_UTF8 */ | 2 /* PR_AUTO_FLUSH */);
 #endif
+	/* `--hlmod-version` prints the runtime version and exits before Python or the
+	 * game is touched, so tooling can ask an install which hlmod it holds. */
+	if( argc == 2 && pcompare(argv[1], PSTR("--hlmod-version")) == 0 ) {
+		printf("%s\n", HLMOD_VERSION);
+		return 0;
+	}
 	if (PyImport_AppendInittab("hlmod", PyInit_hlmod) == -1) {
         fprintf(stderr, "Fatal Error: Could not add 'hlmod' to the built-in module table\n");
         return 1;
@@ -180,7 +186,7 @@ int main(int argc, pchar *argv[]) {
 		file = arg;
 		break;
 	}
-#define COPOUT printf("HL/JIT %d.%d.%d (c)2015-2025 Haxe Foundation. hlmod (c)2025 N3rdL0rd\n  Usage: hl [--generate-stubs] <file>\n",HL_VERSION>>16,(HL_VERSION>>8)&0xFF,HL_VERSION&0xFF);return 1;
+#define COPOUT printf("HL/JIT %d.%d.%d (c)2015-2025 Haxe Foundation. hlmod (c)2025 N3rdL0rd\n  Usage: hl [--generate-stubs] [--hlmod-version] <file>\n",HL_VERSION>>16,(HL_VERSION>>8)&0xFF,HL_VERSION&0xFF);return 1;
 	if( file == NULL ) {
         if (sdk_only) { COPOUT }
 		FILE *fchk;

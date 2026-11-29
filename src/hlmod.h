@@ -8,7 +8,7 @@
 
 #define HL_MAX_ARGS 64
 #define HLMOD_MAX_INHERITANCE 128
-#define HLMOD_VERSION "0.0.1a"
+#define HLMOD_VERSION "0.1.0"
 #define HLMOD_DEBUG
 
 /* Validity token for a pointer into a native caller's stack frame: shared by
