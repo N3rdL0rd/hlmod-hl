@@ -1,4 +1,5 @@
 #include "hlmod_python.h"
+#include "hlmod_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
@@ -1025,7 +1026,18 @@ void hlmod_python_invoke(void *context, void **slots, vdynamic *result) {
     char *error = NULL;
     bool failed = false;
     int i;
+    /* By-reference arguments usually point into the caller's stack frame: lend
+       them to Python under a lease that ends when this call returns. */
+    HlLease *lease = NULL;
+    if(args && !call->variadic) {
+        for(i = 0; i < nargs; i++) if(signature->fun->args[i]->kind == HREF) {
+            lease = hlmod_lease_new();
+            break;
+        }
+        if(!lease && PyErr_Occurred()) { Py_CLEAR(args); }
+    }
     if(args) {
+        g_cast_lease = lease;
         for(i = 0; i < nargs; i++) {
             PyObject *arg = call->variadic
                 ? hlmod_cast_to_py(spread->at, (char*)hl_aptr(spread, char) + (size_t)i * hl_type_size(spread->at))
@@ -1033,6 +1045,7 @@ void hlmod_python_invoke(void *context, void **slots, vdynamic *result) {
             if(!arg) break;
             PyTuple_SET_ITEM(args, i, arg);
         }
+        g_cast_lease = NULL;
         if(i == nargs) {
             if(callable) value = PyObject_CallObject(callable, args);
             else PyErr_SetString(PyExc_RuntimeError, "Python callback has been collected");
@@ -1046,6 +1059,9 @@ void hlmod_python_invoke(void *context, void **slots, vdynamic *result) {
             if(slot) memcpy(&result->v, slot, hl_type_size(result->t));
         }
     }
+    /* The caller's frame outlives this call only until we return: end every
+       borrow first, whether the Python side returned, raised or kept the object. */
+    if(lease) hlmod_lease_invalidate(lease);
     vdynamic *game_exception = NULL;
     if(!value || PyErr_Occurred()) {
         failed = true;

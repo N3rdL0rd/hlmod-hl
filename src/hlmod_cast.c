@@ -145,7 +145,7 @@ PyObject *hlmod_cast_to_py(hl_type *type, void *ptr)
     } else if (type->kind == HREF) {
         if (!hl_is_gc_ptr(value)) {
             if (!g_cast_lease) {
-                PyErr_SetString(PyExc_TypeError, "Stack-backed HL references can only be received as hook arguments; use HlRef.create with an explicit reference type.");
+                PyErr_SetString(PyExc_TypeError, "This hl.Ref points into a Haxe stack frame and cannot be returned to Python (call result, field or variable read): it would dangle once the frame exits. A hl.Ref can only be received as a parameter of a hook, a Python override or a callback; hook the caller instead, or make the Haxe side return the value rather than the reference.");
                 return NULL;
             }
             return hlmod_wrap_pointer_leased("HlRef", value, type, NULL, g_cast_lease);
